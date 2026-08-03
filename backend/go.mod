@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/gabriel-vasile/mimetype v1.1.1
 	github.com/go-chi/chi/v5 v5.3.1
+	github.com/go-chi/cors v1.2.2
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/ledongthuc/pdf v0.0.0-20250511090121-5959a4027728
 	github.com/lu4p/cat v0.1.5

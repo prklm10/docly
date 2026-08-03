@@ -25,11 +25,9 @@ type Config struct {
 	// embeddings and Q&A synthesis in later units (U4/U6).
 	OpenAIAPIKey string
 
-	// CORSOrigin is the single allowed frontend origin for CORS in later
-	// units (U9's deployed frontend). Loaded and validated for presence
-	// here; not wired into any middleware until that origin exists.
-	// TODO(U7/U9): wire this into CORS middleware in httpserver once the
-	// frontend origin exists — see httpserver/router.go for the TODO there.
+	// CORSOrigin is the single allowed frontend origin for CORS, wired into
+	// the CORS middleware in httpserver.NewRouter (U8). Must be an explicit
+	// origin (e.g. the deployed frontend's URL) — never a wildcard.
 	CORSOrigin string
 }
 

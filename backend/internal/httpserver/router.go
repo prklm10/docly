@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/cors"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"backend/internal/config"
@@ -27,9 +28,17 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
-	// TODO(U7/U9): add CORS middleware here once the deployed frontend
-	// origin exists (config.CORSOrigin). Do not default to a wildcard
-	// origin — the plan requires an explicit allowed origin, never "*".
+	// CORS: allow exactly the configured frontend origin (config.CORSOrigin)
+	// — never a wildcard, per the plan's requirement that the API only
+	// serve the one deployed frontend origin. Only the methods/headers this
+	// API actually uses are allowed.
+	r.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   []string{cfg.CORSOrigin},
+		AllowedMethods:   []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodOptions},
+		AllowedHeaders:   []string{"Content-Type"},
+		AllowCredentials: false,
+		MaxAge:           300,
+	}))
 
 	r.Get("/healthz", healthCheckHandler)
 

@@ -1,0 +1,47 @@
+# Render Blueprint for the document-to-structured-data API.
+#
+# This file only declares the service shape; it does not create the service
+# itself, and it does not (and must not) contain real secret values. When
+# creating the service from this Blueprint in the Render dashboard, Render
+# will prompt for the env vars below that have no `value` (sync: false) --
+# fill those in there, not in this file. See docs/DEPLOYMENT.md for the
+# full setup walkthrough (Supabase -> Render -> frontend host).
+#
+# Docs: https://render.com/docs/blueprint-spec
+
+services:
+  - type: web
+    name: document-structured-data-api
+    runtime: go
+    plan: free
+    region: oregon
+    rootDir: backend
+    buildCommand: go build -o bin/api ./cmd/api
+    startCommand: ./bin/api
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      # Supabase Postgres connection string (pooled connection recommended,
+      # e.g. the "Connection pooling" string from the Supabase project's
+      # Database settings). Required by backend/internal/config.Load.
+      - key: DATABASE_URL
+        sync: false
+
+      # OpenAI API key used for structured field extraction, embeddings,
+      # and Q&A synthesis. Required by backend/internal/config.Load.
+      - key: OPENAI_API_KEY
+        sync: false
+
+      # Exact origin of the deployed frontend (e.g.
+      # https://your-app.vercel.app) -- the API's CORS middleware
+      # (backend/internal/httpserver/router.go) allows exactly this origin
+      # and never a wildcard. There is a chicken-and-egg ordering issue
+      # with the frontend's own URL; see docs/DEPLOYMENT.md step 4.
+      - key: CORS_ORIGIN
+        sync: false
+
+      # Optional: Render sets PORT automatically for web services, and
+      # backend/internal/config.Load defaults to 8080 if PORT is unset.
+      # Only set this explicitly if you need to override Render's default.
+      - key: PORT
+        sync: false
