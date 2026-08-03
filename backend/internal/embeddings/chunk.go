@@ -1,6 +1,6 @@
 // Package embeddings implements U4's chunking + embedding + pgvector-ingest
 // pipeline stage: splitting a document's extracted raw text into overlapping
-// chunks, embedding them in a single batched OpenAI API call, and persisting
+// chunks, embedding them in a single batched Gemini API call, and persisting
 // each chunk + its vector into the chunks table for later retrieval (U6's
 // Q&A similarity search).
 package embeddings

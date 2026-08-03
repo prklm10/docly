@@ -44,8 +44,8 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 
 	r.Get("/healthz", healthCheckHandler)
 
-	extractionClient := extraction.NewOpenAIClient(cfg.OpenAIAPIKey)
-	embeddingsClient := embeddings.NewOpenAIClient(cfg.OpenAIAPIKey)
+	extractionClient := extraction.NewGeminiClient(cfg.GeminiAPIKey, cfg.GeminiExtractionModel, nil)
+	embeddingsClient := embeddings.NewGeminiClient(cfg.GeminiAPIKey, cfg.GeminiEmbeddingModel, nil)
 	chunkStore := embeddings.NewStore(pool)
 	documentsHandler := documents.NewHandler(pool, extractionClient, embeddingsClient)
 
@@ -57,7 +57,7 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 		r.Post("/retry", documentsHandler.Retry)
 	})
 
-	qaLLMClient := qa.NewOpenAIClient(cfg.OpenAIAPIKey)
+	qaLLMClient := qa.NewGeminiClient(cfg.GeminiAPIKey, cfg.GeminiSynthesisModel, nil)
 	qaHandler := qa.NewHandler(embeddingsClient, chunkStore, qaLLMClient)
 
 	r.Post("/query", qaHandler.Query)

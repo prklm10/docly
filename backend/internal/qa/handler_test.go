@@ -14,7 +14,7 @@ import (
 )
 
 // fakeLLMClient is an in-memory LLMClient used so handler tests can run
-// without a live OpenAI API key (none is available in this sandbox). It
+// without a live Gemini API key (none is available in this sandbox). It
 // returns canned grounding/synthesis results or errors, and records how many
 // times each method was called — the key assertion U6's tests need is that
 // SynthesizeAnswer (and, in the zero-rows case, CheckGrounding too) is NEVER
@@ -269,7 +269,7 @@ func TestQuery_SynthesisError_Returns500(t *testing.T) {
 	}
 	llm := &fakeLLMClient{
 		groundingResult: &GroundingResult{Grounded: true},
-		answerErr:       errors.New("openai timeout"),
+		answerErr:       errors.New("gemini timeout"),
 	}
 
 	h := NewHandler(embedder, store, llm)

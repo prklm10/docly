@@ -53,7 +53,7 @@ type Handler struct {
 // LLM field-extraction and embeddings clients. The two LLM clients are
 // injected (rather than built internally) so the upload pipeline's
 // orchestration lives here while the LLM calls themselves stay swappable —
-// production wiring passes real extraction.OpenAIClient/embeddings.OpenAIClient
+// production wiring passes real extraction.GeminiClient/embeddings.GeminiClient
 // implementations (see httpserver/router.go); tests pass fakes implementing
 // extraction.Client/embeddings.Client. The two stores (documents and chunks)
 // are built internally from pool, mirroring how DocumentStore itself is
@@ -506,7 +506,7 @@ func writeDocumentLookupError(w http.ResponseWriter, err error) {
 
 // writeInternalError logs err's full detail server-side and writes a
 // generic, non-leaking 500 response body to the client (Finding 3). A 5xx
-// here can carry raw internal detail — DB driver errors, wrapped OpenAI API
+// here can carry raw internal detail — DB driver errors, wrapped Gemini API
 // error bodies, etc. — that must never reach an anonymous caller verbatim,
 // unlike a 4xx, which is a safe, caller-facing validation message (e.g. "bad
 // file type") by construction. Every StatusInternalServerError response in

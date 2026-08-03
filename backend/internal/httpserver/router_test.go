@@ -16,7 +16,7 @@ func newTestRouter(t *testing.T) http.Handler {
 	cfg := &config.Config{
 		DatabaseURL:  "unused",
 		Port:         "8080",
-		OpenAIAPIKey: "unused",
+		GeminiAPIKey: "unused",
 		CORSOrigin:   "https://app.example.com",
 	}
 	return NewRouter(nil, cfg)

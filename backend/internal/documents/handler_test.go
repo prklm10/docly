@@ -260,7 +260,7 @@ func compareInt64(a, b int64) int {
 var _ DocumentStore = (*fakeStore)(nil)
 
 // fakeExtractionClient is an in-memory extraction.Client used so handler
-// tests can run without a live OpenAI API key (none is available in this
+// tests can run without a live Gemini API key (none is available in this
 // sandbox). It returns a canned result or error, and records how many times
 // it was invoked.
 type fakeExtractionClient struct {
@@ -322,7 +322,7 @@ func succeedingExtractionClient() *fakeExtractionClient {
 // --- U4: chunking/embedding pipeline fakes ---
 
 // fakeEmbeddingsClient is an in-memory embeddings.Client used so handler
-// tests can run without a live OpenAI API key (none is available in this
+// tests can run without a live Gemini API key (none is available in this
 // sandbox). It records how many times it was called and the inputs it last
 // received (so tests can assert the handler makes exactly one batched call
 // with N inputs, not N calls), and returns either a canned/generated set of
@@ -745,7 +745,7 @@ func TestUpload_ExtractionError_MarksDocumentFailed(t *testing.T) {
 	if doc.Status != StatusFailed {
 		t.Errorf("Status = %q, want %q", doc.Status, StatusFailed)
 	}
-	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "refused") {
+	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "declined") {
 		t.Errorf("ErrorMessage = %v, want it to mention the refusal", doc.ErrorMessage)
 	}
 	if store.markFailedCalls != 1 {
@@ -890,7 +890,7 @@ func TestUpload_EmbeddingsAPIError_MarksDocumentFailed(t *testing.T) {
 	content := []byte("Invoice #123\nAmount due: $42.00\n")
 
 	store := &fakeStore{}
-	embClient := &fakeEmbeddingsClient{err: errors.New("embeddings: openai api error (status 500): transient failure")}
+	embClient := &fakeEmbeddingsClient{err: errors.New("embeddings: gemini api error (status 500): transient failure")}
 	chunkStore := &fakeChunkStore{}
 	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
 
@@ -1058,7 +1058,7 @@ func TestPatchFields_CorrectionReflectedInSubsequentGet(t *testing.T) {
 func TestRetry_FailedDocument_ReRunsExtraction(t *testing.T) {
 	store := &fakeStore{}
 	rawText := "Invoice #999\nTotal: $10.00"
-	errMsg := "extraction: openai api error (status 500): transient failure"
+	errMsg := "extraction: gemini api error (status 500): transient failure"
 	store.docs = append(store.docs, &Document{
 		ID:           1,
 		Status:       StatusFailed,
@@ -1246,7 +1246,7 @@ func TestRunExtractionStage_ExtractionFailsAndMarkFailedAlsoFails(t *testing.T) 
 		Fields:  map[string]string{},
 	})
 
-	extractionClient := &fakeExtractionClient{err: errors.New("extraction: openai api error (status 500): transient failure")}
+	extractionClient := &fakeExtractionClient{err: errors.New("extraction: gemini api error (status 500): transient failure")}
 
 	h := &Handler{
 		store:            store,
@@ -1297,7 +1297,7 @@ func TestRetry_MarkFailedAlsoFails_ReturnsFailedStatusAndStopsPipeline(t *testin
 	// ClaimForRetry succeeds normally (that's not what's under test here);
 	// only the subsequent MarkFailed call, made once extraction fails, is
 	// made to fail — simulating a DB hiccup arriving exactly at that moment.
-	extractionClient := &fakeExtractionClient{err: errors.New("extraction: openai api error (status 500): transient failure")}
+	extractionClient := &fakeExtractionClient{err: errors.New("extraction: gemini api error (status 500): transient failure")}
 	embClient := &fakeEmbeddingsClient{}
 	chunkStore := &fakeChunkStore{}
 	h := &Handler{store: store, extractionClient: extractionClient, embeddingsClient: embClient, chunkStore: chunkStore}

@@ -9,7 +9,7 @@ import (
 )
 
 // fakeEmbedder is an in-memory embeddings.Client used so qa package tests
-// can run without a live OpenAI API key (none is available in this
+// can run without a live Gemini API key (none is available in this
 // sandbox). It embeds every input to the same canned vector (or returns a
 // canned error), and records how many times it was called.
 type fakeEmbedder struct {

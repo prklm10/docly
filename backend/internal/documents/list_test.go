@@ -100,7 +100,7 @@ func TestList_FilterByFieldValue_ReturnsOnlyMatchingDocuments(t *testing.T) {
 // state (status + error_message) must stay visible.
 func TestList_FailedDocument_StillAppears(t *testing.T) {
 	store := &fakeStore{}
-	errMsg := "extraction: openai api error (status 500): transient failure"
+	errMsg := "extraction: gemini api error (status 500): transient failure"
 	store.docs = append(store.docs,
 		&Document{ID: 1, Filename: "ok.pdf", Status: StatusReady, Fields: map[string]string{"vendor": "Acme"}},
 		&Document{ID: 2, Filename: "broken.pdf", Status: StatusFailed, ErrorMessage: &errMsg, Fields: map[string]string{}},

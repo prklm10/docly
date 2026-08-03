@@ -27,9 +27,9 @@ services:
       - key: DATABASE_URL
         sync: false
 
-      # OpenAI API key used for structured field extraction, embeddings,
+      # Gemini API key used for structured field extraction, embeddings,
       # and Q&A synthesis. Required by backend/internal/config.Load.
-      - key: OPENAI_API_KEY
+      - key: GEMINI_API_KEY
         sync: false
 
       # Exact origin of the deployed frontend (e.g.

@@ -49,7 +49,8 @@ credentials on Supabase/Render/Vercel-or-Netlify that only you hold.
 3. Set these environment variables in the Render dashboard (never commit
    real values for these — `render.yaml` intentionally leaves them blank):
    - `DATABASE_URL` — the Supabase pooled connection string from step 1.5
-   - `OPENAI_API_KEY` — your OpenAI API key
+   - `GEMINI_API_KEY` — your Gemini API key, generated at
+     https://ai.google.dev/gemini-api/docs/api-key
    - `CORS_ORIGIN` — see step 4 below (chicken-and-egg with the frontend URL)
    - `PORT` — optional; Render sets this automatically, and the app
      defaults to `8080` if unset

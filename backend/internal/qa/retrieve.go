@@ -26,17 +26,20 @@ const DefaultTopK = 5
 // relevant documents for the question (R12), short-circuiting before any
 // LLM call.
 //
-// Cosine distance for OpenAI's text-embedding-3-small ranges roughly 0
-// (identical) to 2 (opposite); in practice, semantically related text on
-// this model typically lands below ~0.25, while unrelated text commonly
-// falls in the ~0.3-0.6+ range. 0.35 is chosen as a deliberately
+// This value and its rationale carry over unchanged from the prior
+// OpenAI-based client (text-embedding-3-small), where cosine distance ranges
+// roughly 0 (identical) to 2 (opposite): semantically related text on that
+// model typically landed below ~0.25, while unrelated text commonly fell in
+// the ~0.3-0.6+ range. 0.35 was chosen as a deliberately
 // permissive-but-not-wide-open first cut: tight enough to reject clearly
 // off-topic questions before spending an LLM call, loose enough not to
 // reject legitimate paraphrased questions against a small demo-scale
-// corpus. The plan explicitly defers tuning this to real query/document
-// pairs (Open Questions: "Deferred to Implementation") — the more important
-// defense against a threshold that's too loose at small-corpus scale is the
-// secondary LLM grounding check in synthesize.go, not this constant alone.
+// corpus. This has not been re-validated against gemini-embedding-001's own
+// distance distribution (which may differ) — the plan explicitly defers
+// tuning this to real query/document pairs (Open Questions: "Deferred to
+// Implementation"), and the more important defense against a threshold
+// that's too loose at small-corpus scale is the secondary LLM grounding
+// check in synthesize.go, not this constant alone.
 const DistanceThreshold = 0.35
 
 // NoMatchReason distinguishes why Retrieve found no usable candidate chunks,

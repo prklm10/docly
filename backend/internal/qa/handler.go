@@ -36,7 +36,7 @@ type Handler struct {
 
 // NewHandler builds a Handler backed by the given embeddings client, chunk
 // store, and LLM client. All three are injected interfaces — not concrete
-// OpenAI/pgx types — so production wiring (httpserver/router.go) passes real
+// Gemini/pgx types — so production wiring (httpserver/router.go) passes real
 // implementations while tests pass fakes, mirroring documents.NewHandler's
 // pattern (see documents/handler.go).
 func NewHandler(embeddingsClient embeddings.Client, chunkStore embeddings.ChunkStore, llmClient LLMClient) *Handler {
@@ -161,7 +161,7 @@ func noMatchResponse() queryResponse {
 // writeInternalError logs err's full detail server-side and writes a
 // generic, non-leaking 500 response body to the client (Finding 3) —
 // mirroring documents.writeInternalError. A 5xx here can carry raw
-// retrieval/store errors or wrapped OpenAI API error bodies (grounding
+// retrieval/store errors or wrapped Gemini API error bodies (grounding
 // check, synthesis), which must never reach an anonymous caller verbatim,
 // unlike a 4xx (e.g. the empty-question validation above), which is a safe,
 // caller-facing message by construction. Every StatusInternalServerError
