@@ -42,10 +42,48 @@ const (
 	// text is rejected before we ever call into the decompressing extractor.
 	docxMaxDeclaredUncompressedBytes = 100 * 1024 * 1024 // 100MB
 
-	// docxMaxExtractedChars is a second, independent cap applied to the
-	// final extracted text after decompression, as defense-in-depth against
-	// zip headers that under-report their true uncompressed size.
-	docxMaxExtractedChars = 5_000_000
+	// docxMaxCompressionRatio rejects a DOCX, before any decompression is
+	// attempted, if the zip central directory's declared total uncompressed
+	// size exceeds the file's actual on-disk (compressed) byte count by more
+	// than this ratio. This is a second, independent metadata-only guard
+	// alongside docxMaxDeclaredUncompressedBytes.
+	//
+	// Why it's needed: docxMaxDeclaredUncompressedBytes only bounds a zip
+	// that honestly declares a huge uncompressed size. The decompression
+	// library actually used (lu4p/cat) never cross-validates the declared
+	// size against what it actually decompresses — it unconditionally reads
+	// the full decompressed content regardless of what either guard found.
+	// So a zip crafted to *under*-report its declared uncompressed size (small
+	// declared size, real content much larger) would sail past that check
+	// and straight into unbounded decompression. A declared-to-compressed
+	// ratio this far out of proportion — a handful of on-disk bytes claiming
+	// to expand to many times that — is a strong tell of exactly that kind
+	// of dishonest zip, so rejecting it here raises the bar meaningfully,
+	// combined with the fact that the input bytes are already capped by the
+	// caller's ~20-25MB upload size limit.
+	//
+	// Residual risk (explicitly NOT solved by this check, or by
+	// docxMaxDeclaredUncompressedBytes, so don't read either as a complete
+	// fix): lu4p/cat has no size-bounded decompression API of its own. A DOCX
+	// that declares a *plausible* ratio relative to its compressed size (so
+	// it passes both metadata guards) but is still large enough post-
+	// decompression to be problematic — or one whose true decompressed
+	// content quietly exceeds what its own metadata implies — is only caught
+	// afterwards, by capExtractedText's post-decompression character cap.
+	// That cap bounds the text we go on to store/return, but not the
+	// transient memory lu4p/cat allocates while decompressing in the first
+	// place. Fully closing that gap would require a size-bounded
+	// decompression path, which is out of scope here (see Finding 2).
+	docxMaxCompressionRatio = 100
+
+	// maxExtractedChars is the cap on the number of characters (runes) in
+	// extracted text, applied via capExtractedText to both DOCX and PDF
+	// extraction. For DOCX it is a second, independent guard (defense-in-
+	// depth against zip metadata that under-reports true uncompressed size,
+	// see docxMaxCompressionRatio above); for PDF, which has no equivalent
+	// upstream metadata to check before decompression, it is the only guard
+	// against unbounded extracted text (Finding 1).
+	maxExtractedChars = 5_000_000
 )
 
 // ValidateExtension checks the filename's extension against the server-side
@@ -89,8 +127,20 @@ func ExtractText(ext string, data []byte) (string, error) {
 	}
 }
 
-// extractPDF extracts plain text from PDF bytes using ledongthuc/pdf.
+// extractPDF extracts plain text from PDF bytes using ledongthuc/pdf, then
+// applies the same character-count cap (capExtractedText) the DOCX path
+// applies after its own decompression (Finding 1: PDF extraction previously
+// had no equivalent cap at all, unlike DOCX).
 func extractPDF(data []byte) (string, error) {
+	return extractPDFWithCap(data, maxExtractedChars)
+}
+
+// extractPDFWithCap is extractPDF with the character cap taken as an
+// explicit parameter — mirroring checkDocxDeclaredSize's maxBytes parameter
+// — so tests can exercise the real PDF-parsing-plus-cap path against a small
+// fixture using a tiny cap, rather than needing an actual multi-million-
+// character PDF fixture on disk to prove the over-cap path fails.
+func extractPDFWithCap(data []byte, maxChars int) (string, error) {
 	reader, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return "", fmt.Errorf("documents: opening pdf: %w", err)
@@ -106,15 +156,22 @@ func extractPDF(data []byte) (string, error) {
 		return "", fmt.Errorf("documents: reading extracted pdf text: %w", err)
 	}
 
-	return buf.String(), nil
+	return capExtractedText(buf.String(), maxChars)
 }
 
 // extractDOCX extracts plain text from DOCX bytes using lu4p/cat, guarded
-// against a crafted DOCX zip-bombing into unbounded text. The declared-size
-// check runs before cat.FromBytes performs any decompression/buffering; the
-// character-count cap after extraction is a second, independent guard.
+// against a crafted DOCX zip-bombing into unbounded text by three layered
+// checks, in order: the declared-size check and the compression-ratio check
+// both run before cat.FromBytes performs any decompression/buffering
+// (metadata only, see checkDocxDeclaredSize and docxMaxCompressionRatio's
+// doc comments — including the residual risk the ratio check does not
+// close); the character-count cap after extraction is a third, independent
+// guard against either metadata check being fooled.
 func extractDOCX(data []byte) (string, error) {
 	if err := checkDocxDeclaredSize(data, docxMaxDeclaredUncompressedBytes); err != nil {
+		return "", err
+	}
+	if err := checkDocxCompressionRatio(data, docxMaxCompressionRatio); err != nil {
 		return "", err
 	}
 
@@ -123,7 +180,7 @@ func extractDOCX(data []byte) (string, error) {
 		return "", fmt.Errorf("documents: extracting docx text: %w", err)
 	}
 
-	return capExtractedText(text, docxMaxExtractedChars)
+	return capExtractedText(text, maxExtractedChars)
 }
 
 // extractTXT reads TXT bytes directly, requiring valid UTF-8 text.
@@ -151,6 +208,37 @@ func checkDocxDeclaredSize(data []byte, maxBytes int64) error {
 		if total > uint64(maxBytes) {
 			return fmt.Errorf("documents: docx declared uncompressed content (%d bytes) exceeds the %d byte cap (possible zip bomb)", total, maxBytes)
 		}
+	}
+
+	return nil
+}
+
+// checkDocxCompressionRatio inspects a DOCX's zip central directory
+// (metadata only — no decompression) and rejects it if the sum of declared
+// uncompressed entry sizes exceeds the file's actual (compressed) byte count
+// by more than maxRatio. This runs alongside checkDocxDeclaredSize as a
+// second, independent metadata-only guard — see docxMaxCompressionRatio's
+// doc comment for why it's needed and what it does not fully close.
+func checkDocxCompressionRatio(data []byte, maxRatio int64) error {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return fmt.Errorf("documents: docx is not a valid zip container: %w", err)
+	}
+
+	var declaredUncompressed uint64
+	for _, f := range zr.File {
+		declaredUncompressed += f.UncompressedSize64
+	}
+
+	compressedSize := uint64(len(data))
+	if compressedSize == 0 {
+		return nil
+	}
+
+	if declaredUncompressed > compressedSize*uint64(maxRatio) {
+		return fmt.Errorf(
+			"documents: docx declared uncompressed size (%d bytes) is more than %dx its %d byte compressed size, exceeding the %dx suspicious-ratio cap (possible zip bomb)",
+			declaredUncompressed, declaredUncompressed/compressedSize, compressedSize, maxRatio)
 	}
 
 	return nil

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -121,7 +122,7 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		doc, storeErr := h.store.CreateFailed(ctx, header.Filename, err.Error())
 		if storeErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, storeErr)
+			writeInternalError(w, fmt.Errorf("documents: creating failed document row: %w", storeErr))
 			return
 		}
 		writeJSON(w, http.StatusCreated, doc)
@@ -130,7 +131,7 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 
 	doc, err := h.store.CreateProcessing(ctx, header.Filename, text)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Errorf("documents: creating document row: %w", err))
+		writeInternalError(w, fmt.Errorf("documents: creating document row: %w", err))
 		return
 	}
 
@@ -324,7 +325,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 
 	docs, err := h.store.ListDocuments(r.Context(), params)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Errorf("documents: listing documents: %w", err))
+		writeInternalError(w, fmt.Errorf("documents: listing documents: %w", err))
 		return
 	}
 
@@ -500,8 +501,27 @@ func writeDocumentLookupError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSONError(w, http.StatusInternalServerError, err)
+	writeInternalError(w, fmt.Errorf("documents: document lookup: %w", err))
 }
+
+// writeInternalError logs err's full detail server-side and writes a
+// generic, non-leaking 500 response body to the client (Finding 3). A 5xx
+// here can carry raw internal detail — DB driver errors, wrapped OpenAI API
+// error bodies, etc. — that must never reach an anonymous caller verbatim,
+// unlike a 4xx, which is a safe, caller-facing validation message (e.g. "bad
+// file type") by construction. Every StatusInternalServerError response in
+// this handler goes through this helper rather than writeJSONError directly;
+// 4xx call sites are unaffected and keep calling writeJSONError with their
+// specific message as before.
+func writeInternalError(w http.ResponseWriter, err error) {
+	log.Printf("documents: internal error: %v", err)
+	writeJSONError(w, http.StatusInternalServerError, errInternalServerError)
+}
+
+// errInternalServerError is the generic message returned to the client for
+// every 5xx response (see writeInternalError) — deliberately free of any
+// request-specific detail.
+var errInternalServerError = errors.New("internal server error")
 
 // writeJSON, writeJSONError, and errorResponse delegate to the shared
 // httpserver/respond package (see its doc comment for why documents imports

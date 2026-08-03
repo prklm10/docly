@@ -114,6 +114,29 @@ func TestExtractText_PDF_Corrupted(t *testing.T) {
 	}
 }
 
+// TestExtractText_PDF_OverCapFails covers Finding 1: PDF extraction, like
+// DOCX extraction, must fail (not silently return truncated or unbounded
+// text) once the extracted text exceeds the character cap. This exercises
+// the real PDF-parsing path (extractPDFWithCap) against a genuine, small
+// fixture with a tiny cap threshold — mirroring how
+// TestCheckDocxDeclaredSize_RejectsBeforeDecompression exercises real
+// zip-parsing logic against a small cap rather than needing an actual
+// oversized fixture on disk.
+func TestExtractText_PDF_OverCapFails(t *testing.T) {
+	data, err := os.ReadFile("testdata/sample.pdf")
+	if err != nil {
+		t.Fatalf("reading fixture: %v", err)
+	}
+
+	// sample.pdf's real extracted text is far more than 1 character, so a
+	// cap of 1 reliably forces the over-cap path without depending on the
+	// fixture's exact extracted length.
+	_, err = extractPDFWithCap(data, 1)
+	if err == nil {
+		t.Fatal("extractPDFWithCap over the cap expected an error, got nil")
+	}
+}
+
 // TestValidateContentType_MismatchedExtension covers a file renamed to a
 // supported extension but whose actual bytes are something else — this must
 // be rejected without trusting the extension (or a client Content-Type)
@@ -132,7 +155,7 @@ func TestValidateContentType_MismatchedExtension(t *testing.T) {
 func TestCapExtractedText_UnderCap(t *testing.T) {
 	text := strings.Repeat("a", 100)
 
-	got, err := capExtractedText(text, docxMaxExtractedChars)
+	got, err := capExtractedText(text, maxExtractedChars)
 	if err != nil {
 		t.Fatalf("capExtractedText unexpected error: %v", err)
 	}
@@ -149,7 +172,7 @@ func TestCapExtractedText_UnderCap(t *testing.T) {
 // allocation) once the extracted text exceeds the configured limit.
 func TestCapExtractedText_OverCap(t *testing.T) {
 	// One character over a small test cap is enough to prove the boundary;
-	// this keeps the test itself fast rather than allocating docxMaxExtractedChars.
+	// this keeps the test itself fast rather than allocating maxExtractedChars.
 	const testCap = 1000
 	text := strings.Repeat("a", testCap+1)
 
@@ -219,5 +242,62 @@ func TestCheckDocxDeclaredSize_UnderCapPasses(t *testing.T) {
 
 	if err := checkDocxDeclaredSize(buf.Bytes(), docxMaxDeclaredUncompressedBytes); err != nil {
 		t.Fatalf("checkDocxDeclaredSize under cap unexpected error: %v", err)
+	}
+}
+
+// TestCheckDocxCompressionRatio_RejectsImplausibleRatio covers Finding 2: a
+// DOCX whose declared uncompressed size is wildly disproportionate to its
+// actual (compressed) on-disk byte count must be rejected before any
+// decompression is attempted. Highly-repetitive content compresses to a
+// tiny fraction of its size under deflate, which produces a large
+// declared/compressed ratio using only genuine zip metadata — the file
+// isn't lying about its declared size (as
+// TestCheckDocxDeclaredSize_RejectsBeforeDecompression's comment notes,
+// zip.Writer computes UncompressedSize64 from the real bytes written) — it
+// is a real, honestly-labeled zip that still has a suspicious ratio, which
+// is exactly the shape of file this guard targets.
+func TestCheckDocxCompressionRatio_RejectsImplausibleRatio(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatalf("zip.Create: %v", err)
+	}
+	if _, err := w.Write([]byte(strings.Repeat("x", 200_000))); err != nil {
+		t.Fatalf("zip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip.Close: %v", err)
+	}
+
+	// A small ratio cap forces rejection regardless of exactly how well
+	// deflate happens to compress this run of repeated bytes.
+	err = checkDocxCompressionRatio(buf.Bytes(), 10)
+	if err == nil {
+		t.Fatal("checkDocxCompressionRatio expected an error for an implausible declared/compressed ratio, got nil")
+	}
+}
+
+// TestCheckDocxCompressionRatio_UnderCapPasses is the happy path: content
+// that isn't wildly more compressible than the real-world docxMaxCompressionRatio
+// cap allows for must pass.
+func TestCheckDocxCompressionRatio_UnderCapPasses(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatalf("zip.Create: %v", err)
+	}
+	if _, err := w.Write([]byte("small, not especially compressible content: 12345 abcde !@#$%")); err != nil {
+		t.Fatalf("zip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip.Close: %v", err)
+	}
+
+	if err := checkDocxCompressionRatio(buf.Bytes(), docxMaxCompressionRatio); err != nil {
+		t.Fatalf("checkDocxCompressionRatio under cap unexpected error: %v", err)
 	}
 }

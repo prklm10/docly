@@ -2,7 +2,9 @@ package qa
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -90,7 +92,7 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 	// above-threshold paths true short-circuits, not just early-return text.
 	result, noMatchReason, err := Retrieve(ctx, h.embeddingsClient, h.chunkStore, body.Question, h.topK)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err)
+		writeInternalError(w, fmt.Errorf("qa: retrieval: %w", err))
 		return
 	}
 	if noMatchReason != noMatchNone {
@@ -111,7 +113,7 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 	// case.
 	grounding, err := h.llmClient.CheckGrounding(ctx, body.Question, chunkTexts)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Errorf("qa: grounding check: %w", err))
+		writeInternalError(w, fmt.Errorf("qa: grounding check: %w", err))
 		return
 	}
 	if grounding == nil || !grounding.Grounded {
@@ -121,7 +123,7 @@ func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
 
 	answer, err := h.llmClient.SynthesizeAnswer(ctx, body.Question, chunkTexts)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Errorf("qa: synthesizing answer: %w", err))
+		writeInternalError(w, fmt.Errorf("qa: synthesizing answer: %w", err))
 		return
 	}
 
@@ -155,6 +157,24 @@ func citationDocumentIDs(chunks []embeddings.SimilarChunk) []int64 {
 func noMatchResponse() queryResponse {
 	return queryResponse{Answer: noRelevantDocumentsMessage, Found: false}
 }
+
+// writeInternalError logs err's full detail server-side and writes a
+// generic, non-leaking 500 response body to the client (Finding 3) —
+// mirroring documents.writeInternalError. A 5xx here can carry raw
+// retrieval/store errors or wrapped OpenAI API error bodies (grounding
+// check, synthesis), which must never reach an anonymous caller verbatim,
+// unlike a 4xx (e.g. the empty-question validation above), which is a safe,
+// caller-facing message by construction. Every StatusInternalServerError
+// response in this handler goes through this helper.
+func writeInternalError(w http.ResponseWriter, err error) {
+	log.Printf("qa: internal error: %v", err)
+	writeJSONError(w, http.StatusInternalServerError, errInternalServerError)
+}
+
+// errInternalServerError is the generic message returned to the client for
+// every 5xx response (see writeInternalError) — deliberately free of any
+// request-specific detail.
+var errInternalServerError = errors.New("internal server error")
 
 // writeJSON and writeJSONError delegate to the shared httpserver/respond
 // package (see its doc comment for why qa imports a subpackage of
