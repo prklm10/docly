@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +39,7 @@ type fakeStore struct {
 	markFailedCalls    int
 	setFieldsCalls     int
 	markReadyCalls     int
+	listCalls          int
 }
 
 func (f *fakeStore) CreateProcessing(_ context.Context, filename, rawText string) (*Document, error) {
@@ -149,6 +151,72 @@ func (f *fakeStore) SetFields(_ context.Context, id int64, fields map[string]str
 	doc.Fields = fields
 	cp := *doc
 	return &cp, nil
+}
+
+// ListDocuments mirrors Store.ListDocuments's semantics against the
+// in-memory fake: apply the field/value filter (if any), then sort by
+// SortField (falling back to the fields map for anything that isn't one of
+// the top-level columns id/filename/status/created_at), with id as the
+// final tiebreaker — matching the real Store's `ORDER BY <col> <dir>, id ASC`
+// exactly so the two implementations agree on ordering. Never filters on
+// status, so a status=failed document is always included.
+func (f *fakeStore) ListDocuments(_ context.Context, params ListParams) ([]*Document, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+
+	result := []*Document{}
+	for _, d := range f.docs {
+		if params.FilterField != "" && d.Fields[params.FilterField] != params.FilterValue {
+			continue
+		}
+		cp := *d
+		result = append(result, &cp)
+	}
+
+	sort.SliceStable(result, func(i, j int) bool {
+		a, b := result[i], result[j]
+		cmp := compareSortValue(a, b, params.SortField)
+		if cmp == 0 {
+			cmp = compareInt64(a.ID, b.ID)
+		}
+		if params.SortDesc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+
+	return result, nil
+}
+
+// compareSortValue compares a and b on the given field name the same way
+// Store.ListDocuments's SQL does: one of the top-level columns
+// (id/filename/status/created_at) if field names one, else the fields map.
+// Returns <0, 0, or >0.
+func compareSortValue(a, b *Document, field string) int {
+	switch field {
+	case "id":
+		return compareInt64(a.ID, b.ID)
+	case "filename":
+		return strings.Compare(a.Filename, b.Filename)
+	case "status":
+		return strings.Compare(a.Status, b.Status)
+	case "created_at":
+		return a.CreatedAt.Compare(b.CreatedAt)
+	default:
+		return strings.Compare(a.Fields[field], b.Fields[field])
+	}
+}
+
+func compareInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
 }
 
 var _ DocumentStore = (*fakeStore)(nil)

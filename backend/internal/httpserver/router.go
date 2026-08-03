@@ -17,9 +17,9 @@ import (
 )
 
 // NewRouter builds the chi router with standard middleware, the
-// health-check route, and the document endpoints (upload, and the
-// review/correct fields + retry endpoints added in U3). Route registration
-// for qa endpoints happens in later units.
+// health-check route, and the document endpoints (upload; the review/correct
+// fields + retry endpoints added in U3; and the list/filter endpoint added
+// in U5). Route registration for qa endpoints happens in later units.
 func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	r := chi.NewRouter()
 
@@ -37,6 +37,7 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	documentsHandler := documents.NewHandler(pool, extractionClient, embeddingsClient)
 
 	r.Post("/documents", documentsHandler.Upload)
+	r.Get("/documents", documentsHandler.List)
 	r.Route("/documents/{id}", func(r chi.Router) {
 		r.Get("/fields", documentsHandler.GetFields)
 		r.Patch("/fields", documentsHandler.PatchFields)

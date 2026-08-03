@@ -263,6 +263,33 @@ func (h *Handler) markEmbeddingsFailed(ctx context.Context, doc *Document, err e
 	return updated
 }
 
+// documentListResponse is the response body for GET /documents.
+type documentListResponse struct {
+	Documents []*Document `json:"documents"`
+}
+
+// List handles GET /documents: returns every document with its current
+// structured fields (JSONB) and status, optionally filtered/sorted per the
+// ?field=, ?value=, and ?sort= query params — see ParseListParams (list.go)
+// for the full scheme. A document with status=failed is never excluded from
+// the result: its error_message stays visible, so a failure is always
+// visible as a row, never silently dropped from the list.
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	params, err := ParseListParams(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	docs, err := h.store.ListDocuments(r.Context(), params)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Errorf("documents: listing documents: %w", err))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, documentListResponse{Documents: docs})
+}
+
 // fieldsResponse is the response body for GET /documents/{id}/fields.
 type fieldsResponse struct {
 	DocumentID   int64             `json:"document_id"`

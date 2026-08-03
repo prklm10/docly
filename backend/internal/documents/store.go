@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -85,6 +86,16 @@ type DocumentStore interface {
 	// value is what's read everywhere downstream (table, filters, Q&A
 	// context), per origin R6.
 	SetFields(ctx context.Context, id int64, fields map[string]string) (*Document, error)
+
+	// ListDocuments returns every document row — each with its current
+	// fields and status — optionally filtered to documents whose
+	// fields[params.FilterField] equals params.FilterValue exactly, and
+	// sorted per params.SortField/SortDesc. This is the GET /documents
+	// endpoint's persistence (U5). A status=failed document is never
+	// excluded: its error_message stays visible in the result, so a failure
+	// is always visible as a row, never silently dropped from the list. See
+	// ParseListParams (list.go) for the full query-param scheme this serves.
+	ListDocuments(ctx context.Context, params ListParams) ([]*Document, error)
 }
 
 // Store persists document rows against Postgres via pgx.
@@ -233,4 +244,73 @@ func (s *Store) SetFields(ctx context.Context, id int64, fields map[string]strin
 	}
 
 	return doc, nil
+}
+
+// ListDocuments implements DocumentStore.
+//
+// The optional field/value filter is matched server-side against the JSONB
+// fields column via the ->> operator (fields->>$N = $N), per the plan's Key
+// Technical Decisions — the simplest approach given the flat key-value
+// fields schema, with no separate search index needed at this scale. The
+// filter field name is passed as a bound parameter (safe from injection);
+// only the sort column, below, is ever interpolated directly into the SQL
+// text, and only after being checked against the sortableColumns allowlist.
+//
+// The sort column is either interpolated directly (when
+// isSortableColumn(params.SortField) — safe, since it's checked against the
+// sortableColumns allowlist first; a column name cannot itself be a bound
+// query parameter) or, for any other name, matched as a JSONB fields lookup
+// via a bound parameter (fields->>$N). Either way, a document's id is always
+// the final tiebreaker, so the result order is deterministic even when many
+// rows share the same sort value.
+//
+// No WHERE clause ever filters on status, so a status=failed document is
+// always included, its error_message intact.
+func (s *Store) ListDocuments(ctx context.Context, params ListParams) ([]*Document, error) {
+	var (
+		args []interface{}
+		q    strings.Builder
+	)
+
+	q.WriteString(`SELECT id, filename, status, error_message, raw_text, fields, created_at FROM documents`)
+
+	if params.FilterField != "" {
+		args = append(args, params.FilterField, params.FilterValue)
+		fmt.Fprintf(&q, ` WHERE fields->>$%d = $%d`, len(args)-1, len(args))
+	}
+
+	var orderExpr string
+	if isSortableColumn(params.SortField) {
+		orderExpr = params.SortField
+	} else {
+		args = append(args, params.SortField)
+		orderExpr = fmt.Sprintf(`fields->>$%d`, len(args))
+	}
+	dir := "ASC"
+	if params.SortDesc {
+		dir = "DESC"
+	}
+	fmt.Fprintf(&q, ` ORDER BY %s %s, id ASC`, orderExpr, dir)
+
+	rows, err := s.pool.Query(ctx, q.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("documents: listing documents: %w", err)
+	}
+	defer rows.Close()
+
+	docs := []*Document{}
+	for rows.Next() {
+		doc := &Document{}
+		if err := rows.Scan(
+			&doc.ID, &doc.Filename, &doc.Status, &doc.ErrorMessage, &doc.RawText, &doc.Fields, &doc.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("documents: scanning document row: %w", err)
+		}
+		docs = append(docs, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("documents: iterating document rows: %w", err)
+	}
+
+	return docs, nil
 }
