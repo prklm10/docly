@@ -8,23 +8,23 @@ import (
 	"strings"
 	"time"
 
-	"backend/internal/openai"
+	"backend/internal/gemini"
 )
 
-// DefaultSynthesisModel is the OpenAI chat model used for both the grounding
+// DefaultSynthesisModel is the Gemini model used for both the grounding
 // check and answer synthesis. Same model family/tier as extraction.DefaultModel
-// (gpt-4o-mini) — cheap and fast enough for a synchronous request-path call,
-// and Structured Outputs-capable for the grounding check's constrained
-// yes/no+reasoning shape.
-const DefaultSynthesisModel = "gpt-4o-mini"
+// (gemini-3.5-flash-lite) — cheap and fast enough for a synchronous
+// request-path call, and structured-output-capable for the grounding check's
+// constrained yes/no+reasoning shape.
+const DefaultSynthesisModel = "gemini-3.5-flash-lite"
 
-const defaultBaseURL = "https://api.openai.com/v1"
+const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
 // LLMClient is the chat-completion dependency U6 needs: a lightweight
 // grounding check (Approach step 5) and full answer synthesis (step 6).
 // It is a distinct interface from extraction.Client (schema-constrained
 // field extraction, U3) and embeddings.Client (vector embeddings, U4) —
-// all three call OpenAI but against different endpoints/response shapes —
+// all three call Gemini but against different endpoints/response shapes —
 // defined here, package-local, so qa's handler and tests can substitute a
 // fake without real network calls, mirroring extraction.Client's
 // interface+fake pattern (see extraction/client.go, extraction/client_test.go).
@@ -84,63 +84,65 @@ say. Be concise and answer the question directly. If the excerpts only
 partially answer the question, answer what they support and do not invent
 the rest.`
 
-// groundingSchemaName identifies the grounding-check JSON Schema in
-// OpenAI's Structured Outputs response_format.
-const groundingSchemaName = "grounding_check"
-
 // groundingJSONSchema constrains the grounding check's response to a
-// boolean verdict plus a short string reasoning, via OpenAI's Structured
-// Outputs (response_format: json_schema, strict: true) — the same
-// mechanism extraction.Client uses for field extraction (see
+// boolean verdict plus a short string reasoning, via Gemini's structured
+// output (generationConfig.responseSchema) — the same mechanism
+// extraction.GeminiClient uses for field extraction (see
 // extraction/schema.go), applied here to a much smaller schema.
+//
+// Note on "type" casing: Gemini's Schema object uses an uppercase Type enum
+// (OBJECT, BOOLEAN, STRING, ...) rather than lowercase JSON-Schema-style
+// type strings — mirroring extraction/schema.go's fieldExtractionJSONSchema
+// conversion from the prior OpenAI Structured Outputs shape.
 var groundingJSONSchema = map[string]any{
-	"type": "object",
+	"type": "OBJECT",
 	"properties": map[string]any{
 		"grounded": map[string]any{
-			"type":        "boolean",
+			"type":        "BOOLEAN",
 			"description": "true only if the excerpts genuinely contain information that answers or is directly relevant to the question",
 		},
 		"reasoning": map[string]any{
-			"type":        "string",
+			"type":        "STRING",
 			"description": "one brief sentence explaining the verdict",
 		},
 	},
-	"required":             []string{"grounded", "reasoning"},
-	"additionalProperties": false,
+	"required": []string{"grounded", "reasoning"},
 }
 
-// OpenAIClient calls OpenAI's Chat Completions API for both the grounding
+// GeminiClient calls Gemini's generateContent API for both the grounding
 // check and answer synthesis. It implements LLMClient.
-type OpenAIClient struct {
+type GeminiClient struct {
 	model string
-	llm   *openai.Client
+	llm   *gemini.Client
 }
 
-var _ LLMClient = (*OpenAIClient)(nil)
+var _ LLMClient = (*GeminiClient)(nil)
 
-// NewOpenAIClient builds an OpenAIClient using DefaultSynthesisModel and the
-// real OpenAI API base URL, with a timeout generous enough for a synchronous
-// Q&A request that may make up to two sequential chat completion calls
-// (grounding check, then synthesis).
-func NewOpenAIClient(apiKey string) *OpenAIClient {
-	return &OpenAIClient{
-		model: DefaultSynthesisModel,
-		llm: openai.NewClient(apiKey, defaultBaseURL, &http.Client{
-			Timeout: 60 * time.Second,
-		}),
+// NewGeminiClient builds a GeminiClient targeting model against the real
+// Gemini API base URL. If httpClient is nil, a client with a timeout
+// generous enough for a synchronous Q&A request that may make up to two
+// sequential generateContent calls (grounding check, then synthesis) is
+// used.
+func NewGeminiClient(apiKey, model string, httpClient *http.Client) *GeminiClient {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 60 * time.Second}
+	}
+	return &GeminiClient{
+		model: model,
+		llm:   gemini.NewClient(apiKey, model, defaultBaseURL, httpClient),
 	}
 }
 
 // CheckGrounding implements LLMClient.
-func (c *OpenAIClient) CheckGrounding(ctx context.Context, question string, chunks []string) (*GroundingResult, error) {
-	content, err := c.complete(ctx, groundingSystemPrompt, buildContextPrompt(question, chunks), &openai.ResponseFormat{
-		Type: "json_schema",
-		JSONSchema: openai.JSONSchemaSpec{
-			Name:   groundingSchemaName,
-			Strict: true,
-			Schema: groundingJSONSchema,
-		},
-	})
+//
+// A model decline (see gemini.RefusalError) is NOT collapsed into a generic
+// error here: GenerateContent already returns a typed *gemini.RefusalError
+// in that case, and this only wraps it, via %w, with call-site context, so
+// callers can use errors.As to distinguish a refusal from any other failure
+// — closing the gap qa's previous package-local OpenAI client had relative
+// to extraction.Client's always-typed refusal handling.
+func (c *GeminiClient) CheckGrounding(ctx context.Context, question string, chunks []string) (*GroundingResult, error) {
+	content, err := c.llm.GenerateContent(ctx, groundingSystemPrompt, buildContextPrompt(question, chunks), groundingJSONSchema)
 	if err != nil {
 		return nil, fmt.Errorf("qa: grounding check call: %w", err)
 	}
@@ -157,8 +159,12 @@ func (c *OpenAIClient) CheckGrounding(ctx context.Context, question string, chun
 }
 
 // SynthesizeAnswer implements LLMClient.
-func (c *OpenAIClient) SynthesizeAnswer(ctx context.Context, question string, chunks []string) (string, error) {
-	content, err := c.complete(ctx, synthesisSystemPrompt, buildContextPrompt(question, chunks), nil)
+//
+// Like CheckGrounding, a model decline surfaces as a wrapped
+// *gemini.RefusalError (via GenerateContent), not a generic error — see
+// CheckGrounding's doc comment.
+func (c *GeminiClient) SynthesizeAnswer(ctx context.Context, question string, chunks []string) (string, error) {
+	content, err := c.llm.GenerateContent(ctx, synthesisSystemPrompt, buildContextPrompt(question, chunks), nil)
 	if err != nil {
 		return "", fmt.Errorf("qa: answer synthesis call: %w", err)
 	}
@@ -180,30 +186,4 @@ func buildContextPrompt(question string, chunks []string) string {
 		fmt.Fprintf(&b, "[%d] %s\n\n", i+1, chunk)
 	}
 	return b.String()
-}
-
-// complete sends a single Chat Completions request with the given system
-// prompt, user prompt, and optional response_format, and returns the
-// response message's content, delegating the actual HTTP request/decode/
-// refusal-detection work to the shared backend/internal/openai package.
-//
-// Unlike qa's previous package-local implementation, a model refusal is NOT
-// collapsed into a generic error here: CreateChatCompletion already returns
-// a typed *openai.RefusalError in that case, and complete passes it through
-// unchanged (only wrapping it, via %w, with call-site context in
-// CheckGrounding/SynthesizeAnswer) so callers can use errors.As to
-// distinguish a refusal from any other failure — the same typed handling
-// extraction.Client has always had (see extraction/client.go's
-// *RefusalError doc comment).
-func (c *OpenAIClient) complete(ctx context.Context, systemPrompt, userPrompt string, format *openai.ResponseFormat) (string, error) {
-	req := openai.ChatCompletionsRequest{
-		Model: c.model,
-		Messages: []openai.ChatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
-		ResponseFormat: format,
-	}
-
-	return c.llm.CreateChatCompletion(ctx, req)
 }

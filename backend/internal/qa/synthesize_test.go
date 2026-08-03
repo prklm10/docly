@@ -10,29 +10,34 @@ import (
 	"strings"
 	"testing"
 
-	"backend/internal/openai"
+	"backend/internal/gemini"
 )
 
-// newTestClient builds an OpenAIClient pointed at a local httptest.Server
-// standing in for the real OpenAI API, mirroring
+// newTestClient builds a GeminiClient pointed at a local httptest.Server
+// standing in for the real Gemini API, mirroring
 // extraction/client_test.go's newTestClient — no real network calls (no
-// live OpenAI API key is available in this sandbox).
-func newTestClient(baseURL string) *OpenAIClient {
-	return &OpenAIClient{
+// live Gemini API key is available in this sandbox).
+func newTestClient(baseURL string) *GeminiClient {
+	return &GeminiClient{
 		model: DefaultSynthesisModel,
-		llm:   openai.NewClient("test-api-key", baseURL, http.DefaultClient),
+		llm:   gemini.NewClient("test-api-key", DefaultSynthesisModel, baseURL, http.DefaultClient),
 	}
 }
 
-func chatResponseWithContent(t *testing.T, content string) string {
+// generateContentResponseWithText builds a minimal, valid generateContent
+// response body whose first candidate's text is the given content string,
+// with a STOP finishReason.
+func generateContentResponseWithText(t *testing.T, text string) string {
 	t.Helper()
 	resp := map[string]any{
-		"choices": []map[string]any{
+		"candidates": []map[string]any{
 			{
-				"message": map[string]any{
-					"content": content,
-					"refusal": "",
+				"content": map[string]any{
+					"parts": []map[string]any{
+						{"text": text},
+					},
 				},
+				"finishReason": "STOP",
 			},
 		},
 	}
@@ -44,23 +49,28 @@ func chatResponseWithContent(t *testing.T, content string) string {
 }
 
 // TestCheckGrounding_HappyPath covers: a grounding check call whose response
-// matches the Structured Outputs schema parses into a GroundingResult.
+// matches the responseSchema parses into a GroundingResult.
 func TestCheckGrounding_HappyPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var captured openai.ChatCompletionsRequest
+		var captured struct {
+			GenerationConfig *struct {
+				ResponseMIMEType string         `json:"responseMimeType"`
+				ResponseSchema   map[string]any `json:"responseSchema"`
+			} `json:"generationConfig"`
+		}
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decoding captured request: %v", err)
 		}
-		if captured.ResponseFormat == nil || captured.ResponseFormat.Type != "json_schema" {
-			t.Errorf("ResponseFormat = %+v, want json_schema Structured Outputs", captured.ResponseFormat)
+		if captured.GenerationConfig == nil || captured.GenerationConfig.ResponseMIMEType != "application/json" {
+			t.Errorf("GenerationConfig = %+v, want responseMimeType application/json", captured.GenerationConfig)
 		}
-		if captured.ResponseFormat != nil && !captured.ResponseFormat.JSONSchema.Strict {
-			t.Error("JSONSchema.Strict = false, want true")
+		if captured.GenerationConfig != nil && captured.GenerationConfig.ResponseSchema == nil {
+			t.Error("GenerationConfig.ResponseSchema = nil, want the grounding schema")
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, `{"grounded":true,"reasoning":"excerpt directly answers the question"}`)))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `{"grounded":true,"reasoning":"excerpt directly answers the question"}`)))
 	}))
 	defer server.Close()
 
@@ -84,7 +94,7 @@ func TestCheckGrounding_NotGrounded(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, `{"grounded":false,"reasoning":"excerpt is unrelated to the question"}`)))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `{"grounded":false,"reasoning":"excerpt is unrelated to the question"}`)))
 	}))
 	defer server.Close()
 
@@ -98,16 +108,22 @@ func TestCheckGrounding_NotGrounded(t *testing.T) {
 	}
 }
 
-// TestCheckGrounding_Refusal covers the error path: a model refusal during
-// the grounding check must surface as a typed *openai.RefusalError (wrapped
-// with qa call-site context), not a generic untyped error — the same typed
-// refusal handling extraction.Client has always had, now shared via the
-// backend/internal/openai package's CreateChatCompletion.
+// TestCheckGrounding_Refusal covers the error path: a model refusal (a
+// non-STOP/MAX_TOKENS finishReason) during the grounding check must surface
+// as a typed *gemini.RefusalError (wrapped with qa call-site context), not a
+// generic untyped error — the same typed refusal handling extraction.Client
+// has always had, now shared via the backend/internal/gemini package's
+// GenerateContent. This is the bug the OpenAI->Gemini consolidation was
+// meant to fix: qa's old hand-rolled OpenAI client collapsed a refusal into
+// a generic error instead of a typed one.
 func TestCheckGrounding_Refusal(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"content": "", "refusal": "cannot evaluate this content"}},
+			"candidates": []map[string]any{
+				{
+					"content":      map[string]any{"parts": []map[string]any{{"text": ""}}},
+					"finishReason": "SAFETY",
+				},
 			},
 		}
 		b, _ := json.Marshal(resp)
@@ -123,31 +139,74 @@ func TestCheckGrounding_Refusal(t *testing.T) {
 		t.Fatal("CheckGrounding expected an error on refusal, got nil")
 	}
 
-	var refusalErr *openai.RefusalError
+	var refusalErr *gemini.RefusalError
 	if !errors.As(err, &refusalErr) {
-		t.Fatalf("error = %v (%T), want it to wrap a *openai.RefusalError", err, err)
+		t.Fatalf("error = %v (%T), want it to wrap a *gemini.RefusalError", err, err)
 	}
-	if refusalErr.Reason != "cannot evaluate this content" {
-		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "cannot evaluate this content")
+	if refusalErr.Reason != "SAFETY" {
+		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "SAFETY")
+	}
+}
+
+// TestCheckGrounding_APIError covers the error path: a non-2xx response
+// from Gemini must surface as a clear wrapped error.
+func TestCheckGrounding_APIError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+	}))
+	defer server.Close()
+
+	client := newTestClient(server.URL)
+	_, err := client.CheckGrounding(context.Background(), "question", []string{"chunk"})
+	if err == nil {
+		t.Fatal("CheckGrounding expected an error for a non-2xx response, got nil")
+	}
+	if !strings.Contains(err.Error(), "rate limit exceeded") {
+		t.Errorf("error = %q, want it to contain the API error message", err.Error())
+	}
+}
+
+// TestCheckGrounding_MalformedResponse covers a defensive error path: if the
+// model's returned text is not valid JSON (should not happen with a
+// responseSchema, but the client must not panic if it does), CheckGrounding
+// returns a clear error.
+func TestCheckGrounding_MalformedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `not valid json`)))
+	}))
+	defer server.Close()
+
+	client := newTestClient(server.URL)
+	_, err := client.CheckGrounding(context.Background(), "question", []string{"chunk"})
+	if err == nil {
+		t.Fatal("CheckGrounding expected an error for malformed structured content, got nil")
 	}
 }
 
 // TestSynthesizeAnswer_HappyPath covers: a synthesis call returns the
-// model's free-text answer content, without a Structured Outputs
-// response_format (unlike CheckGrounding).
+// model's free-text answer content, without a responseSchema (unlike
+// CheckGrounding).
 func TestSynthesizeAnswer_HappyPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var captured openai.ChatCompletionsRequest
+		var captured struct {
+			GenerationConfig *struct {
+				ResponseMIMEType string `json:"responseMimeType"`
+			} `json:"generationConfig"`
+		}
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decoding captured request: %v", err)
 		}
-		if captured.ResponseFormat != nil {
-			t.Errorf("ResponseFormat = %+v, want nil for free-text synthesis", captured.ResponseFormat)
+		if captured.GenerationConfig != nil {
+			t.Errorf("GenerationConfig = %+v, want nil for free-text synthesis", captured.GenerationConfig)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, "The invoice total is $500.")))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, "The invoice total is $500.")))
 	}))
 	defer server.Close()
 
@@ -163,14 +222,17 @@ func TestSynthesizeAnswer_HappyPath(t *testing.T) {
 
 // TestSynthesizeAnswer_Refusal covers the error path: a model refusal must
 // surface as an error, not be returned as if it were an answer, and — since
-// the drift fix — that error must wrap a typed *openai.RefusalError rather
+// the drift fix — that error must wrap a typed *gemini.RefusalError rather
 // than being collapsed into a plain fmt.Errorf as qa's previous
-// package-local client did.
+// package-local OpenAI client did.
 func TestSynthesizeAnswer_Refusal(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"content": "", "refusal": "cannot comply"}},
+			"candidates": []map[string]any{
+				{
+					"content":      map[string]any{"parts": []map[string]any{{"text": ""}}},
+					"finishReason": "SAFETY",
+				},
 			},
 		}
 		b, _ := json.Marshal(resp)
@@ -185,26 +247,26 @@ func TestSynthesizeAnswer_Refusal(t *testing.T) {
 	if err == nil {
 		t.Fatal("SynthesizeAnswer expected an error on refusal, got nil")
 	}
-	if !strings.Contains(err.Error(), "refused") {
-		t.Errorf("error = %q, want it to mention the refusal", err.Error())
+	if !strings.Contains(err.Error(), "declined") {
+		t.Errorf("error = %q, want it to mention the decline", err.Error())
 	}
 
-	var refusalErr *openai.RefusalError
+	var refusalErr *gemini.RefusalError
 	if !errors.As(err, &refusalErr) {
-		t.Fatalf("error = %v (%T), want it to wrap a *openai.RefusalError", err, err)
+		t.Fatalf("error = %v (%T), want it to wrap a *gemini.RefusalError", err, err)
 	}
-	if refusalErr.Reason != "cannot comply" {
-		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "cannot comply")
+	if refusalErr.Reason != "SAFETY" {
+		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "SAFETY")
 	}
 }
 
 // TestSynthesizeAnswer_APIError covers the error path: a non-2xx response
-// from OpenAI must surface as a clear wrapped error.
+// from Gemini must surface as a clear wrapped error.
 func TestSynthesizeAnswer_APIError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`))
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
 	}))
 	defer server.Close()
 
@@ -219,17 +281,16 @@ func TestSynthesizeAnswer_APIError(t *testing.T) {
 }
 
 // TestSynthesizeAnswer_LiveAPI is an optional, opt-in live-network test
-// against the real OpenAI API, mirroring
-// extraction.TestExtractFields_LiveAPI — skipped unless both
-// OPENAI_API_KEY and QA_LIVE_TEST are set, since no live API key is
-// available in this sandbox.
+// against the real Gemini API, mirroring extraction.TestExtractFields_LiveAPI
+// — skipped unless both GEMINI_API_KEY and QA_LIVE_TEST are set, since no
+// live API key is available in this sandbox.
 func TestSynthesizeAnswer_LiveAPI(t *testing.T) {
-	apiKey := os.Getenv("OPENAI_API_KEY")
+	apiKey := os.Getenv("GEMINI_API_KEY")
 	if apiKey == "" || os.Getenv("QA_LIVE_TEST") == "" {
-		t.Skip("set OPENAI_API_KEY and QA_LIVE_TEST=1 to run this test against the real OpenAI API")
+		t.Skip("set GEMINI_API_KEY and QA_LIVE_TEST=1 to run this test against the real Gemini API")
 	}
 
-	client := NewOpenAIClient(apiKey)
+	client := NewGeminiClient(apiKey, DefaultSynthesisModel, nil)
 	answer, err := client.SynthesizeAnswer(context.Background(), "What is the total?", []string{"Invoice #A-42, total due: $99.50"})
 	if err != nil {
 		t.Fatalf("SynthesizeAnswer against live API unexpected error: %v", err)
