@@ -40,6 +40,13 @@ type fakeStore struct {
 	setFieldsCalls     int
 	markReadyCalls     int
 	listCalls          int
+	claimForRetryCalls int
+
+	// markFailedErr, when non-nil, is returned by MarkFailed instead of a
+	// successful update — used to simulate Finding 3's double-failure edge
+	// case (a pipeline stage fails AND the DB write recording that failure
+	// also fails).
+	markFailedErr error
 }
 
 func (f *fakeStore) CreateProcessing(_ context.Context, filename, rawText string) (*Document, error) {
@@ -116,12 +123,38 @@ func (f *fakeStore) MarkFailed(_ context.Context, id int64, errMsg string) (*Doc
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.markFailedCalls++
+	if f.markFailedErr != nil {
+		return nil, f.markFailedErr
+	}
 	doc := f.findByIDLocked(id)
 	if doc == nil {
 		return nil, ErrNotFound
 	}
 	doc.Status = StatusFailed
 	doc.ErrorMessage = &errMsg
+	cp := *doc
+	return &cp, nil
+}
+
+// ClaimForRetry mirrors Store.ClaimForRetry's atomic semantics: under the
+// same mutex fakeStore already uses to serialize all its methods, only a
+// status=failed document is claimed (flipped to status=processing); anything
+// else (not found, already processing, ready) is rejected — matching the
+// real Store's `UPDATE ... WHERE status = 'failed'` exactly closely enough
+// for handler tests to exercise Finding 2's race guard without a live DB.
+func (f *fakeStore) ClaimForRetry(_ context.Context, id int64) (*Document, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.claimForRetryCalls++
+	doc := f.findByIDLocked(id)
+	if doc == nil {
+		return nil, ErrNotFound
+	}
+	if doc.Status != StatusFailed {
+		cp := *doc
+		return &cp, ErrNotRetryable
+	}
+	doc.Status = StatusProcessing
 	cp := *doc
 	return &cp, nil
 }
@@ -243,6 +276,33 @@ func (f *fakeExtractionClient) ExtractFields(_ context.Context, _ string) (*extr
 }
 
 var _ extraction.Client = (*fakeExtractionClient)(nil)
+
+// blockingExtractionClient blocks inside ExtractFields until unblock is
+// closed, signaling started (via startOnce, so a hypothetical double-call
+// can't panic on a double-close) the first time it's entered. Used by
+// TestRetry_ConcurrentClaims_SecondRejectedWithoutRerunningPipeline (Finding
+// 2) to hold a Retry call genuinely in flight — past its atomic claim, mid
+// pipeline — so a second, truly concurrent Retry call on the same document
+// can be issued and asserted rejected before the first completes.
+type blockingExtractionClient struct {
+	mu      sync.Mutex
+	calls   int
+	once    sync.Once
+	started chan struct{}
+	unblock chan struct{}
+	result  *extraction.Result
+}
+
+func (f *blockingExtractionClient) ExtractFields(_ context.Context, _ string) (*extraction.Result, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	f.once.Do(func() { close(f.started) })
+	<-f.unblock
+	return f.result, nil
+}
+
+var _ extraction.Client = (*blockingExtractionClient)(nil)
 
 // succeedingExtractionClient returns a fakeExtractionClient that always
 // succeeds with a small, plausible set of extracted fields — used by tests
@@ -1067,6 +1127,178 @@ func TestRetry_ReadyDocument_Rejected(t *testing.T) {
 	}
 	if extractionClient.calls != 0 {
 		t.Errorf("extraction client calls = %d, want 0", extractionClient.calls)
+	}
+}
+
+// TestRetry_ConcurrentClaims_SecondRejectedWithoutRerunningPipeline covers
+// Finding 2 (P2): two concurrent POST /documents/{id}/retry calls on the
+// same failed document must not both run the pipeline. The first call is
+// started in a goroutine and held mid-pipeline (blocked inside its
+// extraction client call, i.e. genuinely past the atomic claim that flips
+// status failed -> processing but before the request returns). While it's
+// still in flight, a second retry call for the same document id arrives —
+// it must be rejected with 409 and must not invoke the extraction client
+// itself, proving DocumentStore.ClaimForRetry's atomic conditional UPDATE
+// rejects the second claim rather than letting both callers race through
+// the pipeline (doubling LLM calls, per the finding).
+func TestRetry_ConcurrentClaims_SecondRejectedWithoutRerunningPipeline(t *testing.T) {
+	store := &fakeStore{}
+	rawText := "Invoice #1\nTotal: $1.00"
+	store.docs = append(store.docs, &Document{
+		ID:      1,
+		Status:  StatusFailed,
+		RawText: &rawText,
+		Fields:  map[string]string{},
+	})
+
+	extractionClient := &blockingExtractionClient{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+		result:  &extraction.Result{Fields: map[string]string{"invoice_number": "1"}},
+	}
+	h := newTestHandler(store, extractionClient)
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
+		rec := httptest.NewRecorder()
+		h.Retry(rec, req)
+		firstDone <- rec
+	}()
+
+	// Wait until the first call has actually entered the extraction stage —
+	// i.e. it has already claimed the row (status flipped to processing) —
+	// before issuing the second, so this is a genuine "second arrives after
+	// the first has already claimed the row" race, not a guess about timing.
+	select {
+	case <-extractionClient.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first retry call to enter the extraction stage")
+	}
+
+	secondReq := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
+	secondRec := httptest.NewRecorder()
+	h.Retry(secondRec, secondReq)
+
+	if secondRec.Code != http.StatusConflict {
+		t.Fatalf("second concurrent retry status = %d, want %d (body: %s)", secondRec.Code, http.StatusConflict, secondRec.Body.String())
+	}
+
+	close(extractionClient.unblock)
+
+	var firstRec *httptest.ResponseRecorder
+	select {
+	case firstRec = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first retry call to finish after unblocking it")
+	}
+	if firstRec.Code != http.StatusOK {
+		t.Fatalf("first retry status = %d, want %d (body: %s)", firstRec.Code, http.StatusOK, firstRec.Body.String())
+	}
+
+	extractionClient.mu.Lock()
+	calls := extractionClient.calls
+	extractionClient.mu.Unlock()
+	if calls != 1 {
+		t.Errorf("extraction client calls = %d, want 1 (the second concurrent retry must not re-run the pipeline)", calls)
+	}
+}
+
+// TestRunExtractionStage_ExtractionFailsAndMarkFailedAlsoFails covers Finding
+// 3 (P2): if the extraction stage fails AND the subsequent store.MarkFailed
+// write meant to record that failure *also* fails, the handler must not
+// return the stale pre-update document (which would still show
+// status=processing) — that would let a double failure be misread as "still
+// processing", and Upload/Retry gate the next pipeline stage purely on
+// doc.Status != StatusFailed. The returned document's Status must be forced
+// to StatusFailed in-memory regardless of whether the DB write landed, and
+// Retry must not proceed to the embeddings stage on top of it.
+func TestRunExtractionStage_ExtractionFailsAndMarkFailedAlsoFails(t *testing.T) {
+	store := &fakeStore{markFailedErr: errors.New("documents: db connection reset")}
+	rawText := "Invoice #1\nTotal: $1.00"
+	store.docs = append(store.docs, &Document{
+		ID:      1,
+		Status:  StatusFailed, // pre-retry state; runExtractionStage itself doesn't depend on this
+		RawText: &rawText,
+		Fields:  map[string]string{},
+	})
+
+	extractionClient := &fakeExtractionClient{err: errors.New("extraction: openai api error (status 500): transient failure")}
+
+	h := &Handler{
+		store:            store,
+		extractionClient: extractionClient,
+		embeddingsClient: succeedingEmbeddingsClient(),
+		chunkStore:       succeedingChunkStore(),
+	}
+
+	doc, _ := store.GetByID(context.Background(), 1)
+	got := h.runExtractionStage(context.Background(), doc)
+
+	if got.Status != StatusFailed {
+		t.Fatalf("runExtractionStage() returned Status = %q, want %q even though the MarkFailed DB write itself failed (a stale non-failed status here could fool a caller into treating this stage as still succeeding)", got.Status, StatusFailed)
+	}
+	if got.ErrorMessage == nil {
+		t.Fatal("ErrorMessage is nil, want a message describing both the extraction failure and the MarkFailed failure")
+	}
+	if !strings.Contains(*got.ErrorMessage, "transient failure") {
+		t.Errorf("ErrorMessage = %q, want it to mention the original extraction failure", *got.ErrorMessage)
+	}
+	if !strings.Contains(*got.ErrorMessage, "db connection reset") {
+		t.Errorf("ErrorMessage = %q, want it to also mention the MarkFailed persistence failure", *got.ErrorMessage)
+	}
+
+	// The caller-facing contract this protects: Retry/Upload gate the next
+	// stage on doc.Status != StatusFailed. Prove that gate now correctly
+	// stops here rather than incorrectly running the embeddings stage.
+	if got.Status != StatusFailed {
+		t.Fatal("expected Status = StatusFailed to correctly gate off the next pipeline stage")
+	}
+}
+
+// TestRetry_MarkFailedAlsoFails_ReturnsFailedStatusAndStopsPipeline covers
+// Finding 3 end-to-end through the Retry handler: when the re-run extraction
+// stage fails and the store's MarkFailed write also fails, the HTTP response
+// must still report status=failed (not a stale "processing"), and the
+// embeddings stage (and its MarkReady) must never run on top of it.
+func TestRetry_MarkFailedAlsoFails_ReturnsFailedStatusAndStopsPipeline(t *testing.T) {
+	store := &fakeStore{markFailedErr: errors.New("documents: db connection reset")}
+	rawText := "Invoice #1\nTotal: $1.00"
+	store.docs = append(store.docs, &Document{
+		ID:      1,
+		Status:  StatusFailed,
+		RawText: &rawText,
+		Fields:  map[string]string{},
+	})
+
+	// ClaimForRetry succeeds normally (that's not what's under test here);
+	// only the subsequent MarkFailed call, made once extraction fails, is
+	// made to fail — simulating a DB hiccup arriving exactly at that moment.
+	extractionClient := &fakeExtractionClient{err: errors.New("extraction: openai api error (status 500): transient failure")}
+	embClient := &fakeEmbeddingsClient{}
+	chunkStore := &fakeChunkStore{}
+	h := &Handler{store: store, extractionClient: extractionClient, embeddingsClient: embClient, chunkStore: chunkStore}
+
+	req := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
+	rec := httptest.NewRecorder()
+	h.Retry(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (the handler still returns the document, just correctly marked failed; body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusFailed {
+		t.Errorf("Status = %q, want %q even though MarkFailed's DB write itself failed", doc.Status, StatusFailed)
+	}
+	if embClient.calls != 0 {
+		t.Errorf("embeddings client calls = %d, want 0 (the embeddings stage must not run once the stage is correctly seen as failed)", embClient.calls)
+	}
+	if chunkStore.saveCalls != 0 {
+		t.Errorf("chunk store SaveChunks calls = %d, want 0", chunkStore.saveCalls)
+	}
+	if store.markReadyCalls != 0 {
+		t.Errorf("markReadyCalls = %d, want 0", store.markReadyCalls)
 	}
 }
 

@@ -34,6 +34,13 @@ type Document struct {
 // by id when no row with that id exists.
 var ErrNotFound = errors.New("documents: document not found")
 
+// ErrNotRetryable is returned by DocumentStore.ClaimForRetry when a document
+// exists but is not currently status=failed — either because it's status=
+// ready, or because another retry call has already claimed it (flipped its
+// status to processing) first. See ClaimForRetry's doc comment for why the
+// claim is intentionally scoped to status=failed only (Finding 2).
+var ErrNotRetryable = errors.New("documents: document is not in a retryable (failed) state")
+
 // DocumentStore is the persistence dependency the upload handler needs.
 // Store (below) is the concrete implementation backed by *pgxpool.Pool;
 // handler tests substitute an in-memory fake against this interface so they
@@ -65,6 +72,30 @@ type DocumentStore interface {
 	// implemented) does that, since a document isn't ready for Q&A until it
 	// has embeddings too.
 	PersistExtractedFields(ctx context.Context, id int64, fields map[string]string) (*Document, error)
+
+	// ClaimForRetry atomically transitions a document from status=failed to
+	// status=processing via a single conditional UPDATE ... WHERE status =
+	// 'failed', so that when two POST /documents/{id}/retry requests race on
+	// the same document, at most one of them observes its row actually
+	// change (and only that one runs the retry pipeline) — Finding 2.
+	//
+	// The claim is deliberately scoped to status=failed only, not also
+	// status=processing: once a document is processing (whether because this
+	// call just claimed it, or because an earlier pipeline run is stuck
+	// mid-flight), a second concurrent claim attempt must keep failing for as
+	// long as it stays processing, or the exact race this method exists to
+	// close would reopen the moment the first claim lands (a WHERE clause
+	// that still matched status=processing would let every subsequent racer
+	// re-"claim" the already-claimed row, since that transition is a no-op).
+	// A consequence: a document stuck in status=processing from a past crash
+	// (not from a live concurrent claim) is no longer retryable through this
+	// endpoint — recovering that case safely would need a lease/heartbeat
+	// column this fix does not add; see the retry handler's doc comment.
+	//
+	// Returns ErrNotFound if no document with id exists, or ErrNotRetryable
+	// (with the document's current state, for a useful error message) if the
+	// document exists but was not status=failed at claim time.
+	ClaimForRetry(ctx context.Context, id int64) (*Document, error)
 
 	// MarkFailed transitions an existing document row to status=failed with
 	// the given error message. Used when a later pipeline stage (U3 field
@@ -175,6 +206,37 @@ func (s *Store) PersistExtractedFields(ctx context.Context, id int64, fields map
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("documents: persisting extracted fields for document %d: %w", id, err)
+	}
+
+	return doc, nil
+}
+
+// ClaimForRetry implements DocumentStore.
+func (s *Store) ClaimForRetry(ctx context.Context, id int64) (*Document, error) {
+	const q = `
+		UPDATE documents
+		SET status = $1
+		WHERE id = $2 AND status = $3
+		RETURNING id, filename, status, error_message, raw_text, fields, created_at`
+
+	doc := &Document{}
+	err := s.pool.QueryRow(ctx, q, StatusProcessing, id, StatusFailed).Scan(
+		&doc.ID, &doc.Filename, &doc.Status, &doc.ErrorMessage, &doc.RawText, &doc.Fields, &doc.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// The UPDATE's WHERE didn't match: either id doesn't exist, or
+			// the document exists but wasn't status=failed. Disambiguate
+			// with a plain read so the caller gets ErrNotFound vs
+			// ErrNotRetryable (and, for the latter, the document's actual
+			// current state to report back to the client).
+			existing, getErr := s.GetByID(ctx, id)
+			if getErr != nil {
+				return nil, getErr
+			}
+			return existing, ErrNotRetryable
+		}
+		return nil, fmt.Errorf("documents: claiming document %d for retry: %w", id, err)
 	}
 
 	return doc, nil

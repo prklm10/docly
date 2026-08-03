@@ -134,3 +134,106 @@ func TestStore_SaveAndQuerySimilarChunks_Integration(t *testing.T) {
 		t.Errorf("nearest result Distance = %v, want ~0 for an identical query vector", nearest.Distance)
 	}
 }
+
+// TestStore_SaveChunks_RetryReplacesRatherThanAppends is the live-database
+// integration test for Finding 1 (P1): retrying a document must replace its
+// chunk rows, not duplicate them. Without SaveChunks clearing a document's
+// prior chunks first, an earlier attempt that persisted chunks but then
+// failed only at the final status update would leave a second, duplicate
+// chunk set behind on retry — permanently polluting Q&A retrieval content.
+//
+// This calls SaveChunks twice for the same document id with two different
+// (disjoint) chunk sets and asserts only the second set's rows exist
+// afterward — proving the second call replaced rather than appended to the
+// first. Skips gracefully when DATABASE_URL is unset, matching this file's
+// other live-DB test.
+func TestStore_SaveChunks_RetryReplacesRatherThanAppends(t *testing.T) {
+	connString := os.Getenv("DATABASE_URL")
+	if connString == "" {
+		t.Skip("DATABASE_URL not set; skipping live-database integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pool, err := db.NewPool(ctx, connString)
+	if err != nil {
+		t.Fatalf("db.NewPool() returned error against live DATABASE_URL: %v", err)
+	}
+	defer pool.Close()
+
+	migrationSQL, err := os.ReadFile("../../migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("reading migration file: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(migrationSQL)); err != nil {
+		t.Fatalf("applying migration: %v", err)
+	}
+
+	var documentID int64
+	err = pool.QueryRow(ctx, `
+		INSERT INTO documents (filename, status, raw_text)
+		VALUES ($1, $2, $3)
+		RETURNING id`, "retry-test.txt", "processing", "test content").Scan(&documentID)
+	if err != nil {
+		t.Fatalf("inserting test document row: %v", err)
+	}
+	defer func() {
+		if _, err := pool.Exec(ctx, `DELETE FROM documents WHERE id = $1`, documentID); err != nil {
+			t.Errorf("cleaning up test document %d: %v", documentID, err)
+		}
+	}()
+
+	store := NewStore(pool)
+
+	firstAttempt := []Chunk{
+		{Content: "first attempt chunk A", Embedding: unitVector(0)},
+		{Content: "first attempt chunk B", Embedding: unitVector(1)},
+	}
+	if err := store.SaveChunks(ctx, documentID, firstAttempt); err != nil {
+		t.Fatalf("SaveChunks() first attempt unexpected error: %v", err)
+	}
+
+	// Simulate a retry after the first attempt's chunks landed but a later
+	// pipeline step (e.g. the final status update) failed: a second call to
+	// SaveChunks for the same document id, with a different chunk set.
+	secondAttempt := []Chunk{
+		{Content: "second attempt chunk X", Embedding: unitVector(2)},
+	}
+	if err := store.SaveChunks(ctx, documentID, secondAttempt); err != nil {
+		t.Fatalf("SaveChunks() second attempt unexpected error: %v", err)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT content FROM chunks WHERE document_id = $1 ORDER BY chunk_index`, documentID)
+	if err != nil {
+		t.Fatalf("querying chunks for document %d: %v", documentID, err)
+	}
+	defer rows.Close()
+
+	var contents []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatalf("scanning chunk row: %v", err)
+		}
+		contents = append(contents, c)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterating chunk rows: %v", err)
+	}
+
+	if len(contents) != len(secondAttempt) {
+		t.Fatalf("chunk rows for document %d = %v (%d rows), want exactly the second attempt's %d row(s) — the first attempt's rows must have been replaced, not appended to",
+			documentID, contents, len(contents), len(secondAttempt))
+	}
+	for i, want := range secondAttempt {
+		if contents[i] != want.Content {
+			t.Errorf("chunk row %d content = %q, want %q", i, contents[i], want.Content)
+		}
+	}
+	for _, c := range contents {
+		if strings.Contains(c, "first attempt") {
+			t.Errorf("found a first-attempt chunk (%q) still present after retry; SaveChunks must delete prior chunks before inserting the new batch", c)
+		}
+	}
+}

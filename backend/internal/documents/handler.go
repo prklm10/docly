@@ -178,10 +178,17 @@ func (h *Handler) runExtractionStage(ctx context.Context, doc *Document) *Docume
 		updated, storeErr := h.store.MarkFailed(ctx, doc.ID, err.Error())
 		if storeErr != nil {
 			// The extraction failure itself is the more actionable error to
-			// surface to the caller; the store failure is a secondary
-			// concern we can't recover from here, so fall back to the
-			// pre-update doc rather than losing the extraction error.
-			return doc
+			// surface to the caller than the secondary store failure, but we
+			// must not return the stale pre-update doc as-is: its
+			// Status is still whatever it was before this stage ran (e.g.
+			// "processing"), and both Upload and Retry gate the next
+			// pipeline stage purely on doc.Status != StatusFailed. Returning
+			// it unchanged would let a double failure (stage failed AND the
+			// DB write recording that also failed) be misread as "still
+			// processing" and incorrectly let the pipeline proceed — see
+			// Finding 3. forceFailed overrides Status in-memory so that can't
+			// happen, independent of whether the DB write landed.
+			return forceFailed(doc, err, storeErr)
 		}
 		return updated
 	}
@@ -191,7 +198,7 @@ func (h *Handler) runExtractionStage(ctx context.Context, doc *Document) *Docume
 		wrapped := fmt.Errorf("documents: persisting extracted fields: %w", err)
 		updated2, storeErr := h.store.MarkFailed(ctx, doc.ID, wrapped.Error())
 		if storeErr != nil {
-			return doc
+			return forceFailed(doc, wrapped, storeErr)
 		}
 		return updated2
 	}
@@ -257,16 +264,44 @@ func (h *Handler) runEmbeddingsStage(ctx context.Context, doc *Document) *Docume
 	return updated
 }
 
-// markEmbeddingsFailed marks doc status=failed with err's message, falling
-// back to the pre-update doc (rather than losing the more actionable
-// embeddings-stage error) if the store update itself fails — mirroring
-// runExtractionStage's equivalent fallback.
+// markEmbeddingsFailed marks doc status=failed with err's message. If the
+// store update itself also fails, it returns a forceFailed copy of doc
+// (Status overridden to StatusFailed in-memory) rather than the stale
+// pre-update doc — mirroring runExtractionStage's equivalent fallback; see
+// its comment and forceFailed's doc comment for why (Finding 3).
 func (h *Handler) markEmbeddingsFailed(ctx context.Context, doc *Document, err error) *Document {
 	updated, storeErr := h.store.MarkFailed(ctx, doc.ID, err.Error())
 	if storeErr != nil {
-		return doc
+		return forceFailed(doc, err, storeErr)
 	}
 	return updated
+}
+
+// forceFailed returns a shallow copy of doc with Status overridden to
+// StatusFailed and ErrorMessage set to describe both stageErr (the pipeline
+// stage failure that triggered the MarkFailed call) and persistErr (the
+// secondary failure of that MarkFailed DB write itself).
+//
+// It exists for exactly one situation (Finding 3): a pipeline stage fails,
+// and the subsequent store.MarkFailed call meant to record that failure
+// *also* fails. Without this, the caller would fall back to returning doc
+// unmodified — still showing whatever Status it had before the stage ran
+// (e.g. "processing") — and Upload/Retry gate the next pipeline stage (and
+// the client-visible response) purely on doc.Status != StatusFailed. A
+// silently-stale doc would therefore let a double failure be misread as
+// "still processing" and either incorrectly advance the pipeline or report
+// a misleading status to the caller. Forcing Status here makes the failure
+// visible in-memory regardless of whether the DB write actually landed —
+// the persistErr text is preserved in ErrorMessage so the underlying
+// persistence problem isn't lost, even though it isn't durably stored.
+func forceFailed(doc *Document, stageErr, persistErr error) *Document {
+	cp := *doc
+	cp.Status = StatusFailed
+	msg := fmt.Sprintf(
+		"%s (additionally, persisting this failure to the database also failed: %s)",
+		stageErr.Error(), persistErr.Error())
+	cp.ErrorMessage = &msg
+	return &cp
 }
 
 // documentListResponse is the response body for GET /documents.
@@ -367,11 +402,28 @@ func (h *Handler) PatchFields(w http.ResponseWriter, r *http.Request) {
 // Retry handles POST /documents/{id}/retry: re-runs the handler-owned
 // pipeline — field extraction (U3), then chunking/embedding (U4) — against
 // the document's already-stored raw_text, without requiring the user to
-// re-upload the file. Allowed for documents in status=failed, or a stuck
-// status=processing (e.g. after a handler crash mid-pipeline) — both are
-// recoverable, not dead ends, per the plan's Key Technical Decisions. As
-// with Upload, status=ready is only reached once both stages succeed; the
-// embeddings stage does not run if extraction fails on this retry.
+// re-upload the file. As with Upload, status=ready is only reached once both
+// stages succeed; the embeddings stage does not run if extraction fails on
+// this retry.
+//
+// Allowed only for documents currently in status=failed, claimed atomically
+// via DocumentStore.ClaimForRetry (a conditional UPDATE ... WHERE status =
+// 'failed') before the pipeline runs — see Finding 2. This closes a race
+// where two concurrent retry calls on the same document both passed a plain
+// status check and both ran the full pipeline (doubling LLM calls, and
+// racing the final status/chunk writes): now at most one concurrent caller
+// ever observes its claim succeed, and every other one is rejected with 409
+// without running any part of the pipeline.
+//
+// One behavior change from before: a document stuck in status=processing
+// (e.g. after a handler crash mid-pipeline, with no live retry in flight)
+// is no longer retryable through this endpoint. Once processing is a
+// claimable target state as well as failed, a second concurrent claim
+// attempt can no longer be told apart from the first — status=processing
+// stays true for both, so the very race this fix closes would reopen for
+// that case. Recovering a genuinely stuck (crashed, not concurrently
+// claimed) processing document safely would need a lease/heartbeat concept
+// this fix does not add, and is out of scope here.
 func (h *Handler) Retry(w http.ResponseWriter, r *http.Request) {
 	id, err := parseDocumentID(r)
 	if err != nil {
@@ -381,21 +433,33 @@ func (h *Handler) Retry(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	doc, err := h.store.GetByID(ctx, id)
+	// Read first, purely to give a clear 404/422 for a nonexistent document
+	// or one with no raw_text to retry from — checked before the atomic
+	// claim below so a retry that can't possibly succeed never flips the
+	// document's status to processing in the first place. raw_text is
+	// immutable once a document row exists, so this read being separate from
+	// the claim introduces no meaningful race.
+	existing, err := h.store.GetByID(ctx, id)
 	if err != nil {
 		writeDocumentLookupError(w, err)
 		return
 	}
 
-	if doc.Status != StatusFailed && doc.Status != StatusProcessing {
-		writeJSONError(w, http.StatusConflict,
-			fmt.Errorf("documents: only failed or processing documents can be retried (document %d has status %q)", doc.ID, doc.Status))
+	if existing.RawText == nil || strings.TrimSpace(*existing.RawText) == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity,
+			fmt.Errorf("documents: document %d has no extracted text to retry field extraction from", id))
 		return
 	}
 
-	if doc.RawText == nil || strings.TrimSpace(*doc.RawText) == "" {
-		writeJSONError(w, http.StatusUnprocessableEntity,
-			fmt.Errorf("documents: document %d has no extracted text to retry field extraction from", doc.ID))
+	doc, err := h.store.ClaimForRetry(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrNotRetryable) {
+			writeJSONError(w, http.StatusConflict, fmt.Errorf(
+				"documents: only a failed document can be retried (document %d has status %q — already ready, or already claimed by another in-flight retry)",
+				id, doc.Status))
+			return
+		}
+		writeDocumentLookupError(w, err)
 		return
 	}
 

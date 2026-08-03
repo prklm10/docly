@@ -68,9 +68,16 @@ var _ ChunkStore = (*Store)(nil)
 // Every chunk's embedding dimension is validated against Dimensions before
 // any row is inserted — an unexpected dimension is a clear, named error
 // here, not a silent/obscure pgvector insert failure discovered only after
-// some rows already landed. All inserts run inside one transaction so a
-// mid-batch failure (validation or a later DB error) leaves no partial
-// chunk set for the document.
+// some rows already landed. Any of the document's existing chunk rows are
+// deleted before the new batch is inserted, all inside one transaction, so
+// a retry (e.g. POST /documents/{id}/retry re-running the embeddings stage)
+// replaces the prior chunk set rather than appending a second copy of it
+// alongside the first — see Finding 1: without this delete, a retry after a
+// partial earlier success (chunks persisted, but the final status update
+// failing) would permanently duplicate that document's Q&A retrieval
+// content. A mid-batch failure (validation, the delete, or a later DB
+// error) still leaves no partial chunk set for the document, since nothing
+// commits until the end.
 func (s *Store) SaveChunks(ctx context.Context, documentID int64, chunks []Chunk) error {
 	if len(chunks) == 0 {
 		return fmt.Errorf("embeddings: no chunks to save for document %d", documentID)
@@ -88,6 +95,10 @@ func (s *Store) SaveChunks(ctx context.Context, documentID int64, chunks []Chunk
 		return fmt.Errorf("embeddings: beginning transaction to save chunks for document %d: %w", documentID, err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op once Commit succeeds
+
+	if _, err := tx.Exec(ctx, `DELETE FROM chunks WHERE document_id = $1`, documentID); err != nil {
+		return fmt.Errorf("embeddings: deleting prior chunks for document %d: %w", documentID, err)
+	}
 
 	const q = `
 		INSERT INTO chunks (document_id, content, embedding, chunk_index)
