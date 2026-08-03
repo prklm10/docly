@@ -3,11 +3,14 @@ package qa
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+
+	"backend/internal/openai"
 )
 
 // newTestClient builds an OpenAIClient pointed at a local httptest.Server
@@ -16,10 +19,8 @@ import (
 // live OpenAI API key is available in this sandbox).
 func newTestClient(baseURL string) *OpenAIClient {
 	return &OpenAIClient{
-		apiKey:     "test-api-key",
-		model:      DefaultSynthesisModel,
-		baseURL:    baseURL,
-		httpClient: http.DefaultClient,
+		model: DefaultSynthesisModel,
+		llm:   openai.NewClient("test-api-key", baseURL, http.DefaultClient),
 	}
 }
 
@@ -46,7 +47,7 @@ func chatResponseWithContent(t *testing.T, content string) string {
 // matches the Structured Outputs schema parses into a GroundingResult.
 func TestCheckGrounding_HappyPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var captured chatCompletionsRequest
+		var captured openai.ChatCompletionsRequest
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decoding captured request: %v", err)
 		}
@@ -97,12 +98,46 @@ func TestCheckGrounding_NotGrounded(t *testing.T) {
 	}
 }
 
+// TestCheckGrounding_Refusal covers the error path: a model refusal during
+// the grounding check must surface as a typed *openai.RefusalError (wrapped
+// with qa call-site context), not a generic untyped error — the same typed
+// refusal handling extraction.Client has always had, now shared via the
+// backend/internal/openai package's CreateChatCompletion.
+func TestCheckGrounding_Refusal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": "", "refusal": "cannot evaluate this content"}},
+			},
+		}
+		b, _ := json.Marshal(resp)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}))
+	defer server.Close()
+
+	client := newTestClient(server.URL)
+	_, err := client.CheckGrounding(context.Background(), "question", []string{"chunk"})
+	if err == nil {
+		t.Fatal("CheckGrounding expected an error on refusal, got nil")
+	}
+
+	var refusalErr *openai.RefusalError
+	if !errors.As(err, &refusalErr) {
+		t.Fatalf("error = %v (%T), want it to wrap a *openai.RefusalError", err, err)
+	}
+	if refusalErr.Reason != "cannot evaluate this content" {
+		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "cannot evaluate this content")
+	}
+}
+
 // TestSynthesizeAnswer_HappyPath covers: a synthesis call returns the
 // model's free-text answer content, without a Structured Outputs
 // response_format (unlike CheckGrounding).
 func TestSynthesizeAnswer_HappyPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var captured chatCompletionsRequest
+		var captured openai.ChatCompletionsRequest
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decoding captured request: %v", err)
 		}
@@ -127,7 +162,10 @@ func TestSynthesizeAnswer_HappyPath(t *testing.T) {
 }
 
 // TestSynthesizeAnswer_Refusal covers the error path: a model refusal must
-// surface as an error, not be returned as if it were an answer.
+// surface as an error, not be returned as if it were an answer, and — since
+// the drift fix — that error must wrap a typed *openai.RefusalError rather
+// than being collapsed into a plain fmt.Errorf as qa's previous
+// package-local client did.
 func TestSynthesizeAnswer_Refusal(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{
@@ -149,6 +187,14 @@ func TestSynthesizeAnswer_Refusal(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "refused") {
 		t.Errorf("error = %q, want it to mention the refusal", err.Error())
+	}
+
+	var refusalErr *openai.RefusalError
+	if !errors.As(err, &refusalErr) {
+		t.Fatalf("error = %v (%T), want it to wrap a *openai.RefusalError", err, err)
+	}
+	if refusalErr.Reason != "cannot comply" {
+		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "cannot comply")
 	}
 }
 

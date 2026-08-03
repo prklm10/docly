@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"backend/internal/openai"
 )
 
 // newTestClient builds an OpenAIClient pointed at a local httptest.Server
@@ -17,10 +19,8 @@ import (
 // real network calls (no live OpenAI API key is available in this sandbox).
 func newTestClient(baseURL string) *OpenAIClient {
 	return &OpenAIClient{
-		apiKey:     "test-api-key",
-		model:      DefaultModel,
-		baseURL:    baseURL,
-		httpClient: http.DefaultClient,
+		model: DefaultModel,
+		llm:   openai.NewClient("test-api-key", baseURL, http.DefaultClient),
 	}
 }
 
@@ -81,7 +81,7 @@ func TestExtractFields_HappyPath(t *testing.T) {
 // builds the request the plan's Key Technical Decisions call for, without
 // relying on a real network call.
 func TestExtractFields_RequestConstruction(t *testing.T) {
-	var captured chatCompletionsRequest
+	var captured openai.ChatCompletionsRequest
 	var authHeader string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +96,7 @@ func TestExtractFields_RequestConstruction(t *testing.T) {
 	defer server.Close()
 
 	client := newTestClient(server.URL)
-	client.apiKey = "sk-test-123"
+	client.llm = openai.NewClient("sk-test-123", server.URL, http.DefaultClient)
 
 	if _, err := client.ExtractFields(context.Background(), "some document text"); err != nil {
 		t.Fatalf("ExtractFields unexpected error: %v", err)
@@ -108,13 +108,13 @@ func TestExtractFields_RequestConstruction(t *testing.T) {
 	if captured.Model != DefaultModel {
 		t.Errorf("Model = %q, want %q", captured.Model, DefaultModel)
 	}
-	if captured.ResponseFormat.Type != "json_schema" {
-		t.Errorf("ResponseFormat.Type = %q, want %q", captured.ResponseFormat.Type, "json_schema")
+	if captured.ResponseFormat == nil || captured.ResponseFormat.Type != "json_schema" {
+		t.Errorf("ResponseFormat.Type = %+v, want %q", captured.ResponseFormat, "json_schema")
 	}
-	if !captured.ResponseFormat.JSONSchema.Strict {
+	if captured.ResponseFormat != nil && !captured.ResponseFormat.JSONSchema.Strict {
 		t.Error("ResponseFormat.JSONSchema.Strict = false, want true (Structured Outputs strict mode)")
 	}
-	if captured.ResponseFormat.JSONSchema.Name != FieldExtractionSchemaName {
+	if captured.ResponseFormat != nil && captured.ResponseFormat.JSONSchema.Name != FieldExtractionSchemaName {
 		t.Errorf("JSONSchema.Name = %q, want %q", captured.ResponseFormat.JSONSchema.Name, FieldExtractionSchemaName)
 	}
 

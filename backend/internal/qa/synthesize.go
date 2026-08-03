@@ -1,14 +1,14 @@
 package qa
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"backend/internal/openai"
 )
 
 // DefaultSynthesisModel is the OpenAI chat model used for both the grounding
@@ -112,10 +112,8 @@ var groundingJSONSchema = map[string]any{
 // OpenAIClient calls OpenAI's Chat Completions API for both the grounding
 // check and answer synthesis. It implements LLMClient.
 type OpenAIClient struct {
-	apiKey     string
-	model      string
-	baseURL    string
-	httpClient *http.Client
+	model string
+	llm   *openai.Client
 }
 
 var _ LLMClient = (*OpenAIClient)(nil)
@@ -126,64 +124,18 @@ var _ LLMClient = (*OpenAIClient)(nil)
 // (grounding check, then synthesis).
 func NewOpenAIClient(apiKey string) *OpenAIClient {
 	return &OpenAIClient{
-		apiKey:  apiKey,
-		model:   DefaultSynthesisModel,
-		baseURL: defaultBaseURL,
-		httpClient: &http.Client{
+		model: DefaultSynthesisModel,
+		llm: openai.NewClient(apiKey, defaultBaseURL, &http.Client{
 			Timeout: 60 * time.Second,
-		},
+		}),
 	}
-}
-
-// --- OpenAI Chat Completions wire types (request/response subset used) ---
-//
-// Package-local rather than reused from extraction.go: this is a distinct
-// client for a distinct purpose (chat-completion Q&A calls vs. schema-bound
-// field extraction), and extraction's wire types are unexported. Keeping
-// qa's copy small and purpose-built (e.g. an optional ResponseFormat, since
-// synthesis does not use Structured Outputs) avoids coupling the two
-// packages together for a handful of struct definitions.
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type jsonSchemaSpec struct {
-	Name   string `json:"name"`
-	Strict bool   `json:"strict"`
-	Schema any    `json:"schema"`
-}
-
-type responseFormat struct {
-	Type       string          `json:"type"`
-	JSONSchema *jsonSchemaSpec `json:"json_schema,omitempty"`
-}
-
-type chatCompletionsRequest struct {
-	Model          string          `json:"model"`
-	Messages       []chatMessage   `json:"messages"`
-	ResponseFormat *responseFormat `json:"response_format,omitempty"`
-}
-
-type chatCompletionsResponse struct {
-	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-			Refusal string `json:"refusal"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-	} `json:"error"`
 }
 
 // CheckGrounding implements LLMClient.
 func (c *OpenAIClient) CheckGrounding(ctx context.Context, question string, chunks []string) (*GroundingResult, error) {
-	content, err := c.complete(ctx, groundingSystemPrompt, buildContextPrompt(question, chunks), &responseFormat{
+	content, err := c.complete(ctx, groundingSystemPrompt, buildContextPrompt(question, chunks), &openai.ResponseFormat{
 		Type: "json_schema",
-		JSONSchema: &jsonSchemaSpec{
+		JSONSchema: openai.JSONSchemaSpec{
 			Name:   groundingSchemaName,
 			Strict: true,
 			Schema: groundingJSONSchema,
@@ -232,67 +184,26 @@ func buildContextPrompt(question string, chunks []string) string {
 
 // complete sends a single Chat Completions request with the given system
 // prompt, user prompt, and optional response_format, and returns the
-// response message's content. A model refusal (OpenAI's `refusal` field) is
-// treated as an error — the same as any other failure to produce usable
-// content — since qa has no separate refusal-handling path distinct from
-// "this call failed."
-func (c *OpenAIClient) complete(ctx context.Context, systemPrompt, userPrompt string, format *responseFormat) (string, error) {
-	reqBody := chatCompletionsRequest{
+// response message's content, delegating the actual HTTP request/decode/
+// refusal-detection work to the shared backend/internal/openai package.
+//
+// Unlike qa's previous package-local implementation, a model refusal is NOT
+// collapsed into a generic error here: CreateChatCompletion already returns
+// a typed *openai.RefusalError in that case, and complete passes it through
+// unchanged (only wrapping it, via %w, with call-site context in
+// CheckGrounding/SynthesizeAnswer) so callers can use errors.As to
+// distinguish a refusal from any other failure — the same typed handling
+// extraction.Client has always had (see extraction/client.go's
+// *RefusalError doc comment).
+func (c *OpenAIClient) complete(ctx context.Context, systemPrompt, userPrompt string, format *openai.ResponseFormat) (string, error) {
+	req := openai.ChatCompletionsRequest{
 		Model: c.model,
-		Messages: []chatMessage{
+		Messages: []openai.ChatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
 		},
 		ResponseFormat: format,
 	}
 
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return "", fmt.Errorf("encoding request body: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return "", fmt.Errorf("building request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return "", fmt.Errorf("calling openai chat completions: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("reading openai response body: %w", err)
-	}
-
-	var parsed chatCompletionsResponse
-	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return "", fmt.Errorf("decoding openai response (status %d): %w", resp.StatusCode, err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		msg := "unknown error"
-		if parsed.Error != nil && parsed.Error.Message != "" {
-			msg = parsed.Error.Message
-		}
-		return "", fmt.Errorf("openai api error (status %d): %s", resp.StatusCode, msg)
-	}
-
-	if len(parsed.Choices) == 0 {
-		return "", fmt.Errorf("openai response contained no choices")
-	}
-
-	message := parsed.Choices[0].Message
-	if message.Refusal != "" {
-		return "", fmt.Errorf("model refused: %s", message.Refusal)
-	}
-	if message.Content == "" {
-		return "", fmt.Errorf("openai response contained neither content nor a refusal")
-	}
-
-	return message.Content, nil
+	return c.llm.CreateChatCompletion(ctx, req)
 }

@@ -5,13 +5,13 @@
 package extraction
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
+
+	"backend/internal/openai"
 )
 
 // DefaultModel is the OpenAI chat model used for field extraction. Chosen
@@ -51,22 +51,21 @@ type Result struct {
 // plan, a refusal is handled identically to any other extraction error: the
 // document is marked status=failed with the refusal reason, and the
 // pipeline stops.
-type RefusalError struct {
-	Reason string
-}
-
-func (e *RefusalError) Error() string {
-	return fmt.Sprintf("extraction: model refused to extract fields: %s", e.Reason)
-}
+//
+// This is a type alias for openai.RefusalError: the refusal-detection logic
+// itself lives in the shared backend/internal/openai package (it's identical
+// for every OpenAI chat-completions caller in this backend), but the alias
+// keeps extraction.RefusalError a valid, stable name for existing callers
+// (see documents/handler.go and documents/handler_test.go) — this is purely
+// an internal implementation change, not a contract change.
+type RefusalError = openai.RefusalError
 
 // OpenAIClient calls OpenAI's Chat Completions API with a Structured
 // Outputs response_format to perform field extraction. It implements
 // Client.
 type OpenAIClient struct {
-	apiKey     string
-	model      string
-	baseURL    string
-	httpClient *http.Client
+	model string
+	llm   *openai.Client
 }
 
 var _ Client = (*OpenAIClient)(nil)
@@ -76,63 +75,24 @@ var _ Client = (*OpenAIClient)(nil)
 // pipeline stage that may be extracting fields from a large document.
 func NewOpenAIClient(apiKey string) *OpenAIClient {
 	return &OpenAIClient{
-		apiKey:  apiKey,
-		model:   DefaultModel,
-		baseURL: defaultBaseURL,
-		httpClient: &http.Client{
+		model: DefaultModel,
+		llm: openai.NewClient(apiKey, defaultBaseURL, &http.Client{
 			Timeout: 90 * time.Second,
-		},
+		}),
 	}
-}
-
-// --- OpenAI Chat Completions wire types (request/response subset used) ---
-
-type chatCompletionsRequest struct {
-	Model          string         `json:"model"`
-	Messages       []chatMessage  `json:"messages"`
-	ResponseFormat responseFormat `json:"response_format"`
-}
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type responseFormat struct {
-	Type       string         `json:"type"`
-	JSONSchema jsonSchemaSpec `json:"json_schema"`
-}
-
-type jsonSchemaSpec struct {
-	Name   string `json:"name"`
-	Strict bool   `json:"strict"`
-	Schema any    `json:"schema"`
-}
-
-type chatCompletionsResponse struct {
-	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-			Refusal string `json:"refusal"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-	} `json:"error"`
 }
 
 // ExtractFields implements Client.
 func (c *OpenAIClient) ExtractFields(ctx context.Context, text string) (*Result, error) {
-	reqBody := chatCompletionsRequest{
+	req := openai.ChatCompletionsRequest{
 		Model: c.model,
-		Messages: []chatMessage{
+		Messages: []openai.ChatMessage{
 			{Role: "system", Content: extractionSystemPrompt},
 			{Role: "user", Content: text},
 		},
-		ResponseFormat: responseFormat{
+		ResponseFormat: &openai.ResponseFormat{
 			Type: "json_schema",
-			JSONSchema: jsonSchemaSpec{
+			JSONSchema: openai.JSONSchemaSpec{
 				Name:   FieldExtractionSchemaName,
 				Strict: true,
 				Schema: fieldExtractionJSONSchema,
@@ -140,57 +100,13 @@ func (c *OpenAIClient) ExtractFields(ctx context.Context, text string) (*Result,
 		},
 	}
 
-	body, err := json.Marshal(reqBody)
+	content, err := c.llm.CreateChatCompletion(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("extraction: encoding request body: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("extraction: building request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("extraction: calling openai chat completions: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("extraction: reading openai response body: %w", err)
-	}
-
-	var parsed chatCompletionsResponse
-	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return nil, fmt.Errorf("extraction: decoding openai response (status %d): %w", resp.StatusCode, err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		msg := "unknown error"
-		if parsed.Error != nil && parsed.Error.Message != "" {
-			msg = parsed.Error.Message
-		}
-		return nil, fmt.Errorf("extraction: openai api error (status %d): %s", resp.StatusCode, msg)
-	}
-
-	if len(parsed.Choices) == 0 {
-		return nil, fmt.Errorf("extraction: openai response contained no choices")
-	}
-
-	message := parsed.Choices[0].Message
-	if message.Refusal != "" {
-		return nil, &RefusalError{Reason: message.Refusal}
-	}
-
-	if message.Content == "" {
-		return nil, fmt.Errorf("extraction: openai response contained neither structured content nor a refusal")
+		return nil, fmt.Errorf("extraction: %w", err)
 	}
 
 	var payload extractionPayload
-	if err := json.Unmarshal([]byte(message.Content), &payload); err != nil {
+	if err := json.Unmarshal([]byte(content), &payload); err != nil {
 		return nil, fmt.Errorf("extraction: parsing structured output content: %w", err)
 	}
 
