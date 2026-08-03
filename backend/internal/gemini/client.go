@@ -24,7 +24,13 @@ import (
 )
 
 // defaultTimeout is used when NewClient is given a nil *http.Client.
-const defaultTimeout = 60 * time.Second
+// Gemini's generation latency is genuinely variable in practice — Google's
+// own guidance and community reports describe intermittent 20-30s+
+// time-to-first-token even in normal operation, occasionally exceeding 90s
+// for a single call with no error until the client gives up. 150s leaves
+// headroom for that variance rather than treating a slow-but-real response
+// as a hard failure.
+const defaultTimeout = 150 * time.Second
 
 // stopFinishReason and maxTokensFinishReason are the two candidates[].
 // finishReason values that do NOT indicate a decline. STOP is normal

@@ -14,10 +14,11 @@ import (
 	"backend/internal/gemini"
 )
 
-// DefaultModel is the Gemini model used for field extraction. Chosen for
-// structured JSON output support at low per-call cost, appropriate for a
-// synchronous per-upload pipeline stage.
-const DefaultModel = "gemini-3.5-flash-lite"
+// DefaultModel is the Gemini model used for field extraction. Confirmed
+// working against the live API (see modelVersion in a real response) and
+// supports structured JSON output, appropriate for a synchronous per-upload
+// pipeline stage.
+const DefaultModel = "gemini-3.6-flash"
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -71,10 +72,13 @@ var _ Client = (*GeminiClient)(nil)
 // NewGeminiClient builds a GeminiClient targeting model against the real
 // Gemini API base URL. If httpClient is nil, a client with a timeout
 // generous enough for a synchronous pipeline stage that may be extracting
-// fields from a large document is used.
+// fields from a large document is used — Gemini's generation latency is
+// genuinely variable in practice (documented intermittent 20-30s+
+// time-to-first-token, occasionally longer), so this leaves headroom rather
+// than treating a slow-but-real response as a hard failure.
 func NewGeminiClient(apiKey, model string, httpClient *http.Client) *GeminiClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 90 * time.Second}
+		httpClient = &http.Client{Timeout: 150 * time.Second}
 	}
 	return &GeminiClient{
 		llm: gemini.NewClient(apiKey, model, defaultBaseURL, httpClient),

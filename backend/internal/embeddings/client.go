@@ -83,7 +83,7 @@ var _ Client = (*GeminiClient)(nil)
 // extraction.NewGeminiClient and the shared internal/gemini.NewClient.
 func NewGeminiClient(apiKey, model string, httpClient *http.Client) *GeminiClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 90 * time.Second}
+		httpClient = &http.Client{Timeout: 150 * time.Second}
 	}
 	return &GeminiClient{
 		apiKey:     apiKey,

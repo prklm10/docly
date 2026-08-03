@@ -12,11 +12,11 @@ import (
 )
 
 // DefaultSynthesisModel is the Gemini model used for both the grounding
-// check and answer synthesis. Same model family/tier as extraction.DefaultModel
-// (gemini-3.5-flash-lite) — cheap and fast enough for a synchronous
-// request-path call, and structured-output-capable for the grounding check's
-// constrained yes/no+reasoning shape.
-const DefaultSynthesisModel = "gemini-3.5-flash-lite"
+// check and answer synthesis. Same model as extraction.DefaultModel
+// (gemini-3.6-flash), confirmed working against the live API — and
+// structured-output-capable for the grounding check's constrained
+// yes/no+reasoning shape.
+const DefaultSynthesisModel = "gemini-3.6-flash"
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -125,7 +125,7 @@ var _ LLMClient = (*GeminiClient)(nil)
 // used.
 func NewGeminiClient(apiKey, model string, httpClient *http.Client) *GeminiClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+		httpClient = &http.Client{Timeout: 150 * time.Second}
 	}
 	return &GeminiClient{
 		model: model,
