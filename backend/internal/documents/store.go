@@ -67,10 +67,17 @@ type DocumentStore interface {
 
 	// MarkFailed transitions an existing document row to status=failed with
 	// the given error message. Used when a later pipeline stage (U3 field
-	// extraction, and eventually U4's embedding stage) fails for a document
-	// that already has a row — as opposed to CreateFailed above, used when
-	// extraction fails before any row exists yet.
+	// extraction, or U4's embedding stage) fails for a document that already
+	// has a row — as opposed to CreateFailed above, used when extraction
+	// fails before any row exists yet.
 	MarkFailed(ctx context.Context, id int64, errMsg string) (*Document, error)
+
+	// MarkReady transitions an existing document row to status=ready,
+	// clearing any prior error_message. This is the handler-owned pipeline's
+	// final step (U4): called only after BOTH field extraction (U3) AND
+	// chunking/embedding (U4) have succeeded — see the plan's Key Technical
+	// Decisions on why status=ready is never set by an intermediate stage.
+	MarkReady(ctx context.Context, id int64) (*Document, error)
 
 	// SetFields overwrites a document's fields JSONB column with
 	// user-corrected values, without touching its status. This is the
@@ -179,6 +186,28 @@ func (s *Store) MarkFailed(ctx context.Context, id int64, errMsg string) (*Docum
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("documents: marking document %d failed: %w", id, err)
+	}
+
+	return doc, nil
+}
+
+// MarkReady implements DocumentStore.
+func (s *Store) MarkReady(ctx context.Context, id int64) (*Document, error) {
+	const q = `
+		UPDATE documents
+		SET status = $1, error_message = NULL
+		WHERE id = $2
+		RETURNING id, filename, status, error_message, raw_text, fields, created_at`
+
+	doc := &Document{}
+	err := s.pool.QueryRow(ctx, q, StatusReady, id).Scan(
+		&doc.ID, &doc.Filename, &doc.Status, &doc.ErrorMessage, &doc.RawText, &doc.Fields, &doc.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("documents: marking document %d ready: %w", id, err)
 	}
 
 	return doc, nil

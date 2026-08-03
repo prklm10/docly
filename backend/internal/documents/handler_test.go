@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"backend/internal/embeddings"
 	"backend/internal/extraction"
 )
 
@@ -35,6 +37,7 @@ type fakeStore struct {
 	persistFieldsCalls int
 	markFailedCalls    int
 	setFieldsCalls     int
+	markReadyCalls     int
 }
 
 func (f *fakeStore) CreateProcessing(_ context.Context, filename, rawText string) (*Document, error) {
@@ -121,6 +124,20 @@ func (f *fakeStore) MarkFailed(_ context.Context, id int64, errMsg string) (*Doc
 	return &cp, nil
 }
 
+func (f *fakeStore) MarkReady(_ context.Context, id int64) (*Document, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markReadyCalls++
+	doc := f.findByIDLocked(id)
+	if doc == nil {
+		return nil, ErrNotFound
+	}
+	doc.Status = StatusReady
+	doc.ErrorMessage = nil
+	cp := *doc
+	return &cp, nil
+}
+
 func (f *fakeStore) SetFields(_ context.Context, id int64, fields map[string]string) (*Document, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -166,6 +183,106 @@ var _ extraction.Client = (*fakeExtractionClient)(nil)
 func succeedingExtractionClient() *fakeExtractionClient {
 	return &fakeExtractionClient{
 		result: &extraction.Result{Fields: map[string]string{"detected_field": "detected_value"}},
+	}
+}
+
+// --- U4: chunking/embedding pipeline fakes ---
+
+// fakeEmbeddingsClient is an in-memory embeddings.Client used so handler
+// tests can run without a live OpenAI API key (none is available in this
+// sandbox). It records how many times it was called and the inputs it last
+// received (so tests can assert the handler makes exactly one batched call
+// with N inputs, not N calls), and returns either a canned/generated set of
+// correctly-dimensioned vectors or a canned error.
+type fakeEmbeddingsClient struct {
+	mu         sync.Mutex
+	calls      int
+	lastInputs []string
+	vectors    [][]float32
+	err        error
+}
+
+func (f *fakeEmbeddingsClient) Embed(_ context.Context, inputs []string) ([][]float32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastInputs = inputs
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.vectors != nil {
+		return f.vectors, nil
+	}
+	// Default: one correctly-dimensioned, non-zero vector per input, so
+	// tests that don't care about specific vector values (most of them) get
+	// a valid happy path for free.
+	vectors := make([][]float32, len(inputs))
+	for i := range vectors {
+		v := make([]float32, embeddings.Dimensions)
+		v[0] = float32(i + 1)
+		vectors[i] = v
+	}
+	return vectors, nil
+}
+
+var _ embeddings.Client = (*fakeEmbeddingsClient)(nil)
+
+// succeedingEmbeddingsClient returns a fakeEmbeddingsClient that always
+// succeeds with correctly-dimensioned vectors.
+func succeedingEmbeddingsClient() *fakeEmbeddingsClient {
+	return &fakeEmbeddingsClient{}
+}
+
+// fakeChunkStore is an in-memory embeddings.ChunkStore used so handler tests
+// can run without a live Postgres instance (none is available in this
+// sandbox). It records how many times SaveChunks was called and what was
+// persisted per document, so tests can assert both the happy path (chunks
+// with embeddings landed) and the error paths (nothing was persisted on
+// failure).
+type fakeChunkStore struct {
+	mu          sync.Mutex
+	saveCalls   int
+	savedChunks map[int64][]embeddings.Chunk
+	err         error
+}
+
+func (f *fakeChunkStore) SaveChunks(_ context.Context, documentID int64, chunks []embeddings.Chunk) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saveCalls++
+	if f.err != nil {
+		return f.err
+	}
+	if f.savedChunks == nil {
+		f.savedChunks = map[int64][]embeddings.Chunk{}
+	}
+	f.savedChunks[documentID] = chunks
+	return nil
+}
+
+func (f *fakeChunkStore) SimilarChunks(_ context.Context, _ []float32, _ int) ([]embeddings.SimilarChunk, error) {
+	return nil, nil
+}
+
+var _ embeddings.ChunkStore = (*fakeChunkStore)(nil)
+
+// succeedingChunkStore returns a fakeChunkStore that always succeeds.
+func succeedingChunkStore() *fakeChunkStore {
+	return &fakeChunkStore{}
+}
+
+// newTestHandler builds a Handler wired with the given store and
+// extractionClient, plus succeeding embeddings fakes by default — the U4
+// pipeline stage that runs after every successful extraction in Upload/Retry
+// needs *some* embeddingsClient/chunkStore or it would nil-panic, and most
+// tests (everything except U4's own error-path tests) only care about the
+// extraction-stage behavior, so a succeeding default keeps them focused.
+func newTestHandler(store DocumentStore, extractionClient extraction.Client) *Handler {
+	return &Handler{
+		store:            store,
+		extractionClient: extractionClient,
+		embeddingsClient: succeedingEmbeddingsClient(),
+		chunkStore:       succeedingChunkStore(),
 	}
 }
 
@@ -246,7 +363,7 @@ func TestUpload_PDF_HappyPath(t *testing.T) {
 	}
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, "sample.pdf", data)
 	rec := httptest.NewRecorder()
@@ -257,8 +374,8 @@ func TestUpload_PDF_HappyPath(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusProcessing {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusProcessing)
+	if doc.Status != StatusReady {
+		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
 	}
 	if doc.RawText == nil || strings.TrimSpace(*doc.RawText) == "" {
 		t.Errorf("RawText is empty, want extracted PDF text")
@@ -266,15 +383,18 @@ func TestUpload_PDF_HappyPath(t *testing.T) {
 	if store.processingCalls != 1 || store.failedCalls != 0 {
 		t.Errorf("store calls: processing=%d failed=%d, want processing=1 failed=0", store.processingCalls, store.failedCalls)
 	}
-	// U3 happy path: the LLM field extraction stage's proposed fields must
-	// be persisted, and the document must remain status=processing (not
-	// ready — U4's embedding stage doesn't exist yet, see the plan's Key
-	// Technical Decisions).
+	// U3+U4 happy path: the LLM field extraction stage's proposed fields
+	// must be persisted, and the document reaches status=ready only once
+	// the U4 embeddings stage (chunk -> batch-embed -> persist) has also
+	// succeeded, per the plan's Key Technical Decisions.
 	if doc.Fields["detected_field"] != "detected_value" {
 		t.Errorf("Fields = %v, want it to contain the extraction client's proposed field", doc.Fields)
 	}
 	if store.persistFieldsCalls != 1 {
 		t.Errorf("persistFieldsCalls = %d, want 1", store.persistFieldsCalls)
+	}
+	if store.markReadyCalls != 1 {
+		t.Errorf("markReadyCalls = %d, want 1", store.markReadyCalls)
 	}
 }
 
@@ -286,7 +406,7 @@ func TestUpload_DOCX_HappyPath(t *testing.T) {
 	}
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, "sample.docx", data)
 	rec := httptest.NewRecorder()
@@ -297,8 +417,8 @@ func TestUpload_DOCX_HappyPath(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusProcessing {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusProcessing)
+	if doc.Status != StatusReady {
+		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
 	}
 	if doc.RawText == nil || !strings.Contains(*doc.RawText, "Lorem ipsum") {
 		t.Errorf("RawText = %v, want it to contain %q", doc.RawText, "Lorem ipsum")
@@ -310,7 +430,7 @@ func TestUpload_TXT_HappyPath(t *testing.T) {
 	content := []byte("Invoice #123\nAmount due: $42.00\n")
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, "invoice.txt", content)
 	rec := httptest.NewRecorder()
@@ -321,8 +441,8 @@ func TestUpload_TXT_HappyPath(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusProcessing {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusProcessing)
+	if doc.Status != StatusReady {
+		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
 	}
 	if doc.RawText == nil || *doc.RawText != string(content) {
 		t.Errorf("RawText = %v, want %q", doc.RawText, string(content))
@@ -341,7 +461,7 @@ func TestUpload_SizeCap_ExactlyAtCapSucceeds(t *testing.T) {
 	content := bytes.Repeat([]byte("a"), MaxUploadBytes-overhead)
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, filename, content)
 	rec := httptest.NewRecorder()
@@ -351,8 +471,8 @@ func TestUpload_SizeCap_ExactlyAtCapSucceeds(t *testing.T) {
 		t.Fatalf("status = %d, want %d for a body exactly at the size cap (body: %.200s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusProcessing {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusProcessing)
+	if doc.Status != StatusReady {
+		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
 	}
 }
 
@@ -366,7 +486,7 @@ func TestUpload_SizeCap_OverCapRejected(t *testing.T) {
 	content := bytes.Repeat([]byte("a"), MaxUploadBytes-overhead+1)
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, filename, content)
 	rec := httptest.NewRecorder()
@@ -395,7 +515,7 @@ func TestUpload_CorruptedPDF_CreatesFailedRow(t *testing.T) {
 	corrupted := []byte("%PDF-1.4\nthis is not a valid pdf body, just garbage\n%%EOF")
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, "corrupted.pdf", corrupted)
 	rec := httptest.NewRecorder()
@@ -427,7 +547,7 @@ func TestUpload_DisallowedFileType_RejectedBeforeExtraction(t *testing.T) {
 	content := []byte("MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00fake exe content")
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := buildMultipartRequest(t, "malware.exe", content)
 	rec := httptest.NewRecorder()
@@ -455,7 +575,7 @@ func TestUpload_MissingFileField(t *testing.T) {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	rec := httptest.NewRecorder()
 	h.Upload(rec, req)
@@ -478,10 +598,7 @@ func TestUpload_ExtractionError_MarksDocumentFailed(t *testing.T) {
 	content := []byte("Invoice #123\nAmount due: $42.00\n")
 
 	store := &fakeStore{}
-	h := &Handler{
-		store:            store,
-		extractionClient: &fakeExtractionClient{err: &extraction.RefusalError{Reason: "disallowed content"}},
-	}
+	h := newTestHandler(store, &fakeExtractionClient{err: &extraction.RefusalError{Reason: "disallowed content"}})
 
 	req := buildMultipartRequest(t, "invoice.txt", content)
 	rec := httptest.NewRecorder()
@@ -514,10 +631,7 @@ func TestUpload_ExtractionEmptyFieldSet_NotTreatedAsFailure(t *testing.T) {
 	content := []byte(" ")
 
 	store := &fakeStore{}
-	h := &Handler{
-		store:            store,
-		extractionClient: &fakeExtractionClient{result: &extraction.Result{Fields: map[string]string{}}},
-	}
+	h := newTestHandler(store, &fakeExtractionClient{result: &extraction.Result{Fields: map[string]string{}}})
 
 	req := buildMultipartRequest(t, "blank.txt", content)
 	rec := httptest.NewRecorder()
@@ -528,8 +642,8 @@ func TestUpload_ExtractionEmptyFieldSet_NotTreatedAsFailure(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusProcessing {
-		t.Errorf("Status = %q, want %q (an empty field set is a successful extraction, not a failure)", doc.Status, StatusProcessing)
+	if doc.Status != StatusReady {
+		t.Errorf("Status = %q, want %q (an empty field set is a successful extraction, not a failure, and the U4 stage still succeeds)", doc.Status, StatusReady)
 	}
 	if doc.Fields == nil {
 		t.Error("Fields is nil, want a non-nil empty object")
@@ -539,6 +653,172 @@ func TestUpload_ExtractionEmptyFieldSet_NotTreatedAsFailure(t *testing.T) {
 	}
 	if store.markFailedCalls != 0 {
 		t.Errorf("markFailedCalls = %d, want 0", store.markFailedCalls)
+	}
+}
+
+// --- U4: chunking/embedding pipeline (pgvector ingest) ---
+
+// multiParagraphContent builds enough whitespace-delimited words (well over
+// embeddings.chunkSizeWords's 500-word target) that ChunkText must produce
+// more than one chunk, for tests exercising the multi-chunk happy path.
+func multiParagraphContent() []byte {
+	paragraph := "The quarterly report summarizes revenue, expenses, and headcount changes across every business unit. "
+	return []byte(strings.Repeat(paragraph, 100)) // ~1500 words
+}
+
+// TestUpload_MultiParagraphDocument_ProducesMultipleChunksViaSingleBatchedCall
+// covers the happy path: a multi-paragraph document produces multiple
+// stored chunks, each with a non-empty (correctly-dimensioned) embedding,
+// via a single batched embeddings call — asserting the fake embeddings
+// client received exactly one call with N inputs, not N calls.
+func TestUpload_MultiParagraphDocument_ProducesMultipleChunksViaSingleBatchedCall(t *testing.T) {
+	content := multiParagraphContent()
+
+	store := &fakeStore{}
+	embClient := &fakeEmbeddingsClient{}
+	chunkStore := &fakeChunkStore{}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+
+	req := buildMultipartRequest(t, "report.txt", content)
+	rec := httptest.NewRecorder()
+	h.Upload(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusReady {
+		t.Fatalf("Status = %q, want %q (body: %s)", doc.Status, StatusReady, rec.Body.String())
+	}
+
+	if embClient.calls != 1 {
+		t.Errorf("embeddings client calls = %d, want 1 (a single batched call, not one per chunk)", embClient.calls)
+	}
+	if len(embClient.lastInputs) <= 1 {
+		t.Fatalf("embeddings client received %d inputs in its one call, want >1 (multi-paragraph document should chunk into multiple pieces)", len(embClient.lastInputs))
+	}
+
+	if chunkStore.saveCalls != 1 {
+		t.Errorf("chunk store SaveChunks calls = %d, want 1", chunkStore.saveCalls)
+	}
+	saved := chunkStore.savedChunks[doc.ID]
+	if len(saved) != len(embClient.lastInputs) {
+		t.Fatalf("saved chunk count = %d, want %d (one saved chunk per embedded input)", len(saved), len(embClient.lastInputs))
+	}
+	for i, c := range saved {
+		if len(c.Embedding) != embeddings.Dimensions {
+			t.Errorf("saved chunk %d embedding dimension = %d, want %d", i, len(c.Embedding), embeddings.Dimensions)
+		}
+		if c.Content == "" {
+			t.Errorf("saved chunk %d content is empty, want non-empty text", i)
+		}
+	}
+}
+
+// TestUpload_ShortDocument_ProducesExactlyOneChunk covers the edge case: a
+// very short document (well below one chunk's ~500-word target size) must
+// still produce exactly one stored chunk, never zero.
+func TestUpload_ShortDocument_ProducesExactlyOneChunk(t *testing.T) {
+	content := []byte("Invoice #1. Total due: $5.\n")
+
+	store := &fakeStore{}
+	embClient := &fakeEmbeddingsClient{}
+	chunkStore := &fakeChunkStore{}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+
+	req := buildMultipartRequest(t, "short.txt", content)
+	rec := httptest.NewRecorder()
+	h.Upload(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusReady {
+		t.Fatalf("Status = %q, want %q (body: %s)", doc.Status, StatusReady, rec.Body.String())
+	}
+
+	if len(embClient.lastInputs) != 1 {
+		t.Errorf("embeddings client received %d inputs, want exactly 1 for a short document", len(embClient.lastInputs))
+	}
+	if got := len(chunkStore.savedChunks[doc.ID]); got != 1 {
+		t.Errorf("saved chunk count = %d, want exactly 1 (never zero) for a short document", got)
+	}
+}
+
+// TestUpload_EmbeddingsAPIError_MarksDocumentFailed covers the error path:
+// the batched embeddings API call fails -> the document ends up
+// status=failed with the error message, and no partial chunk set is
+// persisted (the pipeline reached extraction successfully, proving the
+// failure is specific to the embeddings stage, not extraction).
+func TestUpload_EmbeddingsAPIError_MarksDocumentFailed(t *testing.T) {
+	content := []byte("Invoice #123\nAmount due: $42.00\n")
+
+	store := &fakeStore{}
+	embClient := &fakeEmbeddingsClient{err: errors.New("embeddings: openai api error (status 500): transient failure")}
+	chunkStore := &fakeChunkStore{}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+
+	req := buildMultipartRequest(t, "invoice.txt", content)
+	rec := httptest.NewRecorder()
+	h.Upload(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (a document row is still created; body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusFailed {
+		t.Errorf("Status = %q, want %q", doc.Status, StatusFailed)
+	}
+	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "transient failure") {
+		t.Errorf("ErrorMessage = %v, want it to mention the embeddings API failure", doc.ErrorMessage)
+	}
+	if chunkStore.saveCalls != 0 {
+		t.Errorf("chunk store SaveChunks calls = %d, want 0 (no partial chunks persisted on an embeddings API failure)", chunkStore.saveCalls)
+	}
+	// Extraction itself succeeded (fields were persisted); the failure is
+	// specific to the embeddings stage, proving extraction success alone
+	// does not reach status=ready.
+	if store.persistFieldsCalls != 1 {
+		t.Errorf("persistFieldsCalls = %d, want 1 (extraction stage must have succeeded before the embeddings stage ran)", store.persistFieldsCalls)
+	}
+	if store.markReadyCalls != 0 {
+		t.Errorf("markReadyCalls = %d, want 0 (must never reach ready when the embeddings stage fails)", store.markReadyCalls)
+	}
+}
+
+// TestUpload_EmbeddingWrongDimension_MarksDocumentFailed covers the error
+// path: an embedding is returned with an unexpected vector dimension (not
+// embeddings.Dimensions) -> the document is marked status=failed with a
+// clear error, not left to fail silently/obscurely at DB insert time.
+func TestUpload_EmbeddingWrongDimension_MarksDocumentFailed(t *testing.T) {
+	content := []byte("Invoice #123\nAmount due: $42.00\n") // short -> exactly one chunk
+
+	store := &fakeStore{}
+	embClient := &fakeEmbeddingsClient{vectors: [][]float32{make([]float32, 42)}} // wrong dimension
+	chunkStore := &fakeChunkStore{}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+
+	req := buildMultipartRequest(t, "invoice.txt", content)
+	rec := httptest.NewRecorder()
+	h.Upload(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (a document row is still created; body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusFailed {
+		t.Errorf("Status = %q, want %q", doc.Status, StatusFailed)
+	}
+	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "dimension") {
+		t.Errorf("ErrorMessage = %v, want it to mention the embedding dimension mismatch", doc.ErrorMessage)
+	}
+	if chunkStore.saveCalls != 0 {
+		t.Errorf("chunk store SaveChunks calls = %d, want 0 (a wrong-dimension embedding must be caught before any DB insert is attempted)", chunkStore.saveCalls)
 	}
 }
 
@@ -554,7 +834,7 @@ func TestGetFields_ReturnsCurrentFields(t *testing.T) {
 		RawText: &rawText,
 		Fields:  map[string]string{"invoice_number": "INV-1"},
 	})
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := requestWithIDParam(t, http.MethodGet, "/documents/1/fields", "1", nil)
 	rec := httptest.NewRecorder()
@@ -588,7 +868,7 @@ func TestPatchFields_CorrectionReflectedInSubsequentGet(t *testing.T) {
 		RawText: &rawText,
 		Fields:  map[string]string{"invoice_number": "INV-1"},
 	})
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	patchBody, err := json.Marshal(patchFieldsRequest{Fields: map[string]string{"invoice_number": "INV-CORRECTED"}})
 	if err != nil {
@@ -621,8 +901,9 @@ func TestPatchFields_CorrectionReflectedInSubsequentGet(t *testing.T) {
 
 // TestRetry_FailedDocument_ReRunsExtraction is the happy path for POST
 // /documents/{id}/retry: retrying a status=failed document re-runs field
-// extraction against its stored raw_text and recovers it out of the failed
-// state, without requiring re-upload.
+// extraction against its stored raw_text and, once the U4 embeddings stage
+// also succeeds, recovers it all the way to status=ready — without requiring
+// re-upload.
 func TestRetry_FailedDocument_ReRunsExtraction(t *testing.T) {
 	store := &fakeStore{}
 	rawText := "Invoice #999\nTotal: $10.00"
@@ -638,7 +919,7 @@ func TestRetry_FailedDocument_ReRunsExtraction(t *testing.T) {
 	extractionClient := &fakeExtractionClient{
 		result: &extraction.Result{Fields: map[string]string{"invoice_number": "999", "total": "10.00"}},
 	}
-	h := &Handler{store: store, extractionClient: extractionClient}
+	h := newTestHandler(store, extractionClient)
 
 	req := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
 	rec := httptest.NewRecorder()
@@ -649,8 +930,8 @@ func TestRetry_FailedDocument_ReRunsExtraction(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusProcessing {
-		t.Errorf("Status = %q, want %q (retry recovers a failed document back to processing on success)", doc.Status, StatusProcessing)
+	if doc.Status != StatusReady {
+		t.Errorf("Status = %q, want %q (retry recovers a failed document all the way to ready once both stages succeed)", doc.Status, StatusReady)
 	}
 	if doc.ErrorMessage != nil {
 		t.Errorf("ErrorMessage = %v, want nil after a successful retry", doc.ErrorMessage)
@@ -679,7 +960,7 @@ func TestRetry_NoRawText_Rejected(t *testing.T) {
 	})
 
 	extractionClient := &fakeExtractionClient{result: &extraction.Result{Fields: map[string]string{}}}
-	h := &Handler{store: store, extractionClient: extractionClient}
+	h := newTestHandler(store, extractionClient)
 
 	req := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
 	rec := httptest.NewRecorder()
@@ -707,7 +988,7 @@ func TestRetry_ReadyDocument_Rejected(t *testing.T) {
 	})
 
 	extractionClient := &fakeExtractionClient{result: &extraction.Result{Fields: map[string]string{}}}
-	h := &Handler{store: store, extractionClient: extractionClient}
+	h := newTestHandler(store, extractionClient)
 
 	req := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
 	rec := httptest.NewRecorder()
@@ -725,7 +1006,7 @@ func TestRetry_ReadyDocument_Rejected(t *testing.T) {
 // does not exist.
 func TestGetFields_NotFound(t *testing.T) {
 	store := &fakeStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient()}
+	h := newTestHandler(store, succeedingExtractionClient())
 
 	req := requestWithIDParam(t, http.MethodGet, "/documents/999/fields", "999", nil)
 	rec := httptest.NewRecorder()

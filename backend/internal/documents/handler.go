@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"backend/internal/embeddings"
 	"backend/internal/extraction"
 )
 
@@ -37,16 +38,26 @@ const (
 type Handler struct {
 	store            DocumentStore
 	extractionClient extraction.Client
+	embeddingsClient embeddings.Client
+	chunkStore       embeddings.ChunkStore
 }
 
-// NewHandler builds a documents Handler backed by the given pool and LLM
-// field-extraction client. extractionClient is injected (rather than built
-// internally) so the upload pipeline's orchestration lives here while the
-// LLM call itself stays swappable — production wiring passes a real
-// extraction.OpenAIClient (see httpserver/router.go); tests pass a fake
-// implementing extraction.Client.
-func NewHandler(pool *pgxpool.Pool, extractionClient extraction.Client) *Handler {
-	return &Handler{store: NewStore(pool), extractionClient: extractionClient}
+// NewHandler builds a documents Handler backed by the given pool and the
+// LLM field-extraction and embeddings clients. The two LLM clients are
+// injected (rather than built internally) so the upload pipeline's
+// orchestration lives here while the LLM calls themselves stay swappable —
+// production wiring passes real extraction.OpenAIClient/embeddings.OpenAIClient
+// implementations (see httpserver/router.go); tests pass fakes implementing
+// extraction.Client/embeddings.Client. The two stores (documents and chunks)
+// are built internally from pool, mirroring how DocumentStore itself is
+// built internally here rather than injected.
+func NewHandler(pool *pgxpool.Pool, extractionClient extraction.Client, embeddingsClient embeddings.Client) *Handler {
+	return &Handler{
+		store:            NewStore(pool),
+		extractionClient: extractionClient,
+		embeddingsClient: embeddingsClient,
+		chunkStore:       embeddings.NewStore(pool),
+	}
 }
 
 // Upload handles POST /documents: a multipart file upload that is
@@ -123,17 +134,14 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	// status=failed and the pipeline stops here.
 	doc = h.runExtractionStage(ctx, doc)
 
-	// TODO(U4): this is the handler's pipeline continuation point. Once the
-	// embeddings/chunking package (internal/embeddings) exists: if
-	// doc.Status == StatusProcessing here (i.e. field extraction above
-	// succeeded), chunk doc's raw_text, call the embeddings client, and
-	// persist the resulting chunks. Only after that stage ALSO succeeds
-	// should the document's status be set to StatusReady — per the plan's
-	// Key Technical Decisions, neither this stage nor U3 sets status=ready
-	// on its own, since a document isn't truly ready for Q&A until it has
-	// embeddings too. If the embedding stage fails, mark status=failed here
-	// instead (mirroring runExtractionStage's failure handling below) and
-	// stop, without touching status=ready.
+	// Pipeline stage: chunking + embedding (U4), the handler's final
+	// pipeline step. Only runs if extraction above succeeded — a failed
+	// document has nothing further to do, and re-running this stage against
+	// it would be pointless (it has no fresh raw_text to act on that isn't
+	// already reflected in the failure).
+	if doc.Status != StatusFailed {
+		doc = h.runEmbeddingsStage(ctx, doc)
+	}
 
 	writeJSON(w, http.StatusCreated, doc)
 }
@@ -144,12 +152,12 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 //   - On success, the proposed fields are stored and the document is left in
 //     status=processing (via DocumentStore.PersistExtractedFields) — not
 //     status=ready. Per the plan's Key Technical Decisions, only the final
-//     pipeline stage (U4, not yet implemented) sets status=ready, since a
+//     pipeline stage (U4's runEmbeddingsStage) sets status=ready, since a
 //     document isn't ready for Q&A until it also has embeddings.
 //   - On failure — an API/transport error or a model refusal
 //     (*extraction.RefusalError) — the document is marked status=failed with
-//     the error, and the pipeline stops: nothing after this call runs for a
-//     failed document (see the TODO(U4) note at each call site).
+//     the error, and the pipeline stops: the embeddings stage does not run
+//     for a failed document (see each call site).
 //
 // Shared by Upload (first pipeline run) and Retry (re-running this stage
 // against a document's already-stored raw_text).
@@ -182,6 +190,76 @@ func (h *Handler) runExtractionStage(ctx context.Context, doc *Document) *Docume
 		return updated2
 	}
 
+	return updated
+}
+
+// runEmbeddingsStage invokes the embeddings pipeline (U4) against doc's
+// raw_text — chunk, batch-embed, persist — and persists the outcome. This is
+// the handler-owned pipeline's final stage:
+//
+//   - On success, status is set to StatusReady. Per the plan's Key
+//     Technical Decisions, this is the only place status=ready is ever set —
+//     a document is not ready for Q&A until it has both extracted fields
+//     (U3) and embeddings (U4).
+//   - On any failure — zero chunks produced, the batched embeddings API
+//     call failing, a returned embedding having an unexpected dimension, or
+//     the chunk persistence itself failing — the document is marked
+//     status=failed with the error, and no partial chunk set is left behind
+//     (ChunkStore.SaveChunks is all-or-nothing).
+//
+// Shared by Upload (first pipeline run) and Retry (re-running this stage
+// after a successful extraction retry).
+func (h *Handler) runEmbeddingsStage(ctx context.Context, doc *Document) *Document {
+	rawText := ""
+	if doc.RawText != nil {
+		rawText = *doc.RawText
+	}
+
+	chunkTexts := embeddings.ChunkText(rawText)
+	if len(chunkTexts) == 0 {
+		return h.markEmbeddingsFailed(ctx, doc, fmt.Errorf("embeddings: chunking produced no chunks for document %d", doc.ID))
+	}
+
+	vectors, err := h.embeddingsClient.Embed(ctx, chunkTexts)
+	if err != nil {
+		return h.markEmbeddingsFailed(ctx, doc, fmt.Errorf("embeddings: embedding document %d chunks: %w", doc.ID, err))
+	}
+	if len(vectors) != len(chunkTexts) {
+		return h.markEmbeddingsFailed(ctx, doc, fmt.Errorf(
+			"embeddings: embedding call for document %d returned %d vectors for %d chunks", doc.ID, len(vectors), len(chunkTexts)))
+	}
+
+	chunks := make([]embeddings.Chunk, len(chunkTexts))
+	for i, text := range chunkTexts {
+		if len(vectors[i]) != embeddings.Dimensions {
+			return h.markEmbeddingsFailed(ctx, doc, fmt.Errorf(
+				"embeddings: chunk %d for document %d has embedding dimension %d, want %d",
+				i, doc.ID, len(vectors[i]), embeddings.Dimensions))
+		}
+		chunks[i] = embeddings.Chunk{Content: text, Embedding: vectors[i]}
+	}
+
+	if err := h.chunkStore.SaveChunks(ctx, doc.ID, chunks); err != nil {
+		return h.markEmbeddingsFailed(ctx, doc, fmt.Errorf("embeddings: persisting chunks for document %d: %w", doc.ID, err))
+	}
+
+	updated, err := h.store.MarkReady(ctx, doc.ID)
+	if err != nil {
+		return h.markEmbeddingsFailed(ctx, doc, fmt.Errorf("embeddings: marking document %d ready: %w", doc.ID, err))
+	}
+
+	return updated
+}
+
+// markEmbeddingsFailed marks doc status=failed with err's message, falling
+// back to the pre-update doc (rather than losing the more actionable
+// embeddings-stage error) if the store update itself fails — mirroring
+// runExtractionStage's equivalent fallback.
+func (h *Handler) markEmbeddingsFailed(ctx context.Context, doc *Document, err error) *Document {
+	updated, storeErr := h.store.MarkFailed(ctx, doc.ID, err.Error())
+	if storeErr != nil {
+		return doc
+	}
 	return updated
 }
 
@@ -251,16 +329,14 @@ func (h *Handler) PatchFields(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, doc)
 }
 
-// Retry handles POST /documents/{id}/retry: re-invokes the LLM field
-// extraction stage against the document's already-stored raw_text, without
-// requiring the user to re-upload the file. Allowed for documents in
-// status=failed, or a stuck status=processing (e.g. after a handler crash
-// mid-pipeline) — both are recoverable, not dead ends, per the plan's Key
-// Technical Decisions.
-//
-// TODO(U4): once the embeddings/chunking package exists, retry should also
-// re-invoke that stage after a successful extraction retry (and only then
-// set status=ready), mirroring the Upload pipeline's TODO(U4) above.
+// Retry handles POST /documents/{id}/retry: re-runs the handler-owned
+// pipeline — field extraction (U3), then chunking/embedding (U4) — against
+// the document's already-stored raw_text, without requiring the user to
+// re-upload the file. Allowed for documents in status=failed, or a stuck
+// status=processing (e.g. after a handler crash mid-pipeline) — both are
+// recoverable, not dead ends, per the plan's Key Technical Decisions. As
+// with Upload, status=ready is only reached once both stages succeed; the
+// embeddings stage does not run if extraction fails on this retry.
 func (h *Handler) Retry(w http.ResponseWriter, r *http.Request) {
 	id, err := parseDocumentID(r)
 	if err != nil {
@@ -289,6 +365,10 @@ func (h *Handler) Retry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	doc = h.runExtractionStage(ctx, doc)
+
+	if doc.Status != StatusFailed {
+		doc = h.runEmbeddingsStage(ctx, doc)
+	}
 
 	writeJSON(w, http.StatusOK, doc)
 }

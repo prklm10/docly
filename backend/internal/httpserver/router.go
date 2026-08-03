@@ -12,6 +12,7 @@ import (
 
 	"backend/internal/config"
 	"backend/internal/documents"
+	"backend/internal/embeddings"
 	"backend/internal/extraction"
 )
 
@@ -32,7 +33,8 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	r.Get("/healthz", healthCheckHandler)
 
 	extractionClient := extraction.NewOpenAIClient(cfg.OpenAIAPIKey)
-	documentsHandler := documents.NewHandler(pool, extractionClient)
+	embeddingsClient := embeddings.NewOpenAIClient(cfg.OpenAIAPIKey)
+	documentsHandler := documents.NewHandler(pool, extractionClient, embeddingsClient)
 
 	r.Post("/documents", documentsHandler.Upload)
 	r.Route("/documents/{id}", func(r chi.Router) {
