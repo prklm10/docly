@@ -1,10 +1,5 @@
 package extraction
 
-// FieldExtractionSchemaName is the name passed to OpenAI's json_schema
-// response_format, identifying this schema in API requests (and echoed back
-// in responses).
-const FieldExtractionSchemaName = "document_field_extraction"
-
 // extractionSystemPrompt instructs the model to extract whatever fields are
 // actually present in the document, rather than forcing a fixed business
 // schema (invoice vs. contract vs. resume, etc.) — per the plan, this system
@@ -26,44 +21,46 @@ Rules:
   return an empty fields array. An empty result is a valid, successful
   extraction — not an error.`
 
-// fieldExtractionJSONSchema is the JSON Schema passed to OpenAI's Structured
-// Outputs (response_format: json_schema, strict: true) to constrain the
-// model's output.
+// fieldExtractionJSONSchema is the Gemini responseSchema passed via
+// generationConfig.responseSchema (with responseMimeType: application/json)
+// to constrain the model's output.
 //
-// Deviation from a literal "object with additionalProperties: string" map
-// schema: OpenAI's strict Structured Outputs mode requires a fully closed
-// schema (every property declared up front, additionalProperties: false) to
-// get its near-100% schema-compliance guarantee — the reason the plan chose
-// strict Structured Outputs over plain JSON-mode prompting in the first
-// place (see plan's Context & Research: "LLM structured extraction"). Truly
-// open-ended object keys are not expressible under strict:true. To keep the
+// Note on "type" casing: Gemini's Schema object uses an uppercase Type enum
+// (STRING, OBJECT, ARRAY, ...) rather than lowercase JSON-Schema-style type
+// strings — this was confirmed against the current generateContent API
+// reference and its documented curl examples before writing this schema.
+//
+// Deviation from a literal "object with free-form string values" map schema:
+// this shape (an array of {key, value} pairs) was originally chosen because
+// OpenAI's strict Structured Outputs mode required a fully closed schema
+// (every property declared up front, additionalProperties: false) and
+// couldn't express a truly open-ended object. Gemini's structured output is
+// more lenient — it doesn't require additionalProperties:false and won't
+// hard-reject schema keywords it doesn't support, it just ignores them — but
+// the array-of-pairs shape is kept anyway: it still cleanly expresses the
 // flat, document-agnostic key-value semantics the plan asks for (infer
-// whatever fields are present, no fixed per-document-type schema) while
-// staying strict-mode-compliant, this schema asks for an array of
-// {key, value} string pairs instead of an open object — arrays of a fixed
-// item shape ARE expressible in a closed strict schema. extractionPayload
-// below carries that wire shape, and toFields flattens it into the
+// whatever fields are present, no fixed per-document-type schema), and it
+// keeps this schema portable across both providers. extractionPayload below
+// carries that wire shape, and toFields flattens it into the
 // map[string]string the rest of the system (JSONB fields column, PATCH
 // endpoint, downstream table/filter/Q&A reads) works with.
 var fieldExtractionJSONSchema = map[string]any{
-	"type": "object",
+	"type": "OBJECT",
 	"properties": map[string]any{
 		"fields": map[string]any{
-			"type":        "array",
+			"type":        "ARRAY",
 			"description": "Every distinct field found in the document, as a flat list of key/value pairs. Return an empty array if the document has no extractable fields.",
 			"items": map[string]any{
-				"type": "object",
+				"type": "OBJECT",
 				"properties": map[string]any{
-					"key":   map[string]any{"type": "string"},
-					"value": map[string]any{"type": "string"},
+					"key":   map[string]any{"type": "STRING"},
+					"value": map[string]any{"type": "STRING"},
 				},
-				"required":             []string{"key", "value"},
-				"additionalProperties": false,
+				"required": []string{"key", "value"},
 			},
 		},
 	},
-	"required":             []string{"fields"},
-	"additionalProperties": false,
+	"required": []string{"fields"},
 }
 
 // fieldEntry is a single key/value pair in the model's structured output

@@ -10,32 +10,40 @@ import (
 	"strings"
 	"testing"
 
-	"backend/internal/openai"
+	"backend/internal/gemini"
 )
 
-// newTestClient builds an OpenAIClient pointed at a local httptest.Server
-// standing in for the real OpenAI API, so these tests exercise the actual
+// newTestClient builds a GeminiClient pointed at a local httptest.Server
+// standing in for the real Gemini API, so these tests exercise the actual
 // request-construction and response-parsing logic in client.go without any
-// real network calls (no live OpenAI API key is available in this sandbox).
-func newTestClient(baseURL string) *OpenAIClient {
-	return &OpenAIClient{
-		model: DefaultModel,
-		llm:   openai.NewClient("test-api-key", baseURL, http.DefaultClient),
+// real network calls (no live Gemini API key is available in this sandbox).
+func newTestClient(baseURL string) *GeminiClient {
+	return &GeminiClient{
+		llm: geminiTestClient("test-api-key", baseURL),
 	}
 }
 
-// chatResponseWithContent builds a minimal, valid OpenAI chat completions
-// response body whose message content is the given structured-output JSON
-// string.
-func chatResponseWithContent(t *testing.T, content string) string {
+// geminiTestClient constructs a gemini.Client via the package's exported
+// NewClient, pointed at baseURL with DefaultModel, for use in tests that
+// need to swap the API key.
+func geminiTestClient(apiKey, baseURL string) *gemini.Client {
+	return gemini.NewClient(apiKey, DefaultModel, baseURL, http.DefaultClient)
+}
+
+// generateContentResponseWithText builds a minimal, valid generateContent
+// response body whose first candidate's text is the given structured-output
+// JSON string, with a STOP finishReason.
+func generateContentResponseWithText(t *testing.T, text string) string {
 	t.Helper()
 	resp := map[string]any{
-		"choices": []map[string]any{
+		"candidates": []map[string]any{
 			{
-				"message": map[string]any{
-					"content": content,
-					"refusal": "",
+				"content": map[string]any{
+					"parts": []map[string]any{
+						{"text": text},
+					},
 				},
+				"finishReason": "STOP",
 			},
 		},
 	}
@@ -54,7 +62,7 @@ func TestExtractFields_HappyPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, content)))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, content)))
 	}))
 	defer server.Close()
 
@@ -75,57 +83,75 @@ func TestExtractFields_HappyPath(t *testing.T) {
 	}
 }
 
-// TestExtractFields_RequestConstruction verifies the request sent to OpenAI
-// carries strict Structured Outputs, the configured model, the API key as a
-// bearer token, and the input text in the user message — proving the client
-// builds the request the plan's Key Technical Decisions call for, without
-// relying on a real network call.
+// TestExtractFields_RequestConstruction verifies the request sent to Gemini
+// carries a responseSchema, the configured model in the URL path, the API
+// key as the x-goog-api-key header, and the input text in the user content —
+// proving the client builds the request the plan's Key Technical Decisions
+// call for, without relying on a real network call.
 func TestExtractFields_RequestConstruction(t *testing.T) {
-	var captured openai.ChatCompletionsRequest
-	var authHeader string
+	var captured struct {
+		Contents []struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"contents"`
+		SystemInstruction *struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"systemInstruction"`
+		GenerationConfig *struct {
+			ResponseMIMEType string         `json:"responseMimeType"`
+			ResponseSchema   map[string]any `json:"responseSchema"`
+		} `json:"generationConfig"`
+	}
+	var apiKeyHeader string
+	var requestPath string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader = r.Header.Get("Authorization")
+		apiKeyHeader = r.Header.Get("x-goog-api-key")
+		requestPath = r.URL.Path
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decoding captured request body: %v", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, `{"fields":[]}`)))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `{"fields":[]}`)))
 	}))
 	defer server.Close()
 
-	client := newTestClient(server.URL)
-	client.llm = openai.NewClient("sk-test-123", server.URL, http.DefaultClient)
+	client := &GeminiClient{llm: geminiTestClient("sk-test-123", server.URL)}
 
 	if _, err := client.ExtractFields(context.Background(), "some document text"); err != nil {
 		t.Fatalf("ExtractFields unexpected error: %v", err)
 	}
 
-	if authHeader != "Bearer sk-test-123" {
-		t.Errorf("Authorization header = %q, want %q", authHeader, "Bearer sk-test-123")
+	if apiKeyHeader != "sk-test-123" {
+		t.Errorf("x-goog-api-key header = %q, want %q", apiKeyHeader, "sk-test-123")
 	}
-	if captured.Model != DefaultModel {
-		t.Errorf("Model = %q, want %q", captured.Model, DefaultModel)
+	if !strings.Contains(requestPath, DefaultModel+":generateContent") {
+		t.Errorf("request path = %q, want it to contain %q", requestPath, DefaultModel+":generateContent")
 	}
-	if captured.ResponseFormat == nil || captured.ResponseFormat.Type != "json_schema" {
-		t.Errorf("ResponseFormat.Type = %+v, want %q", captured.ResponseFormat, "json_schema")
+	if captured.GenerationConfig == nil || captured.GenerationConfig.ResponseMIMEType != "application/json" {
+		t.Errorf("GenerationConfig = %+v, want responseMimeType application/json", captured.GenerationConfig)
 	}
-	if captured.ResponseFormat != nil && !captured.ResponseFormat.JSONSchema.Strict {
-		t.Error("ResponseFormat.JSONSchema.Strict = false, want true (Structured Outputs strict mode)")
+	if captured.GenerationConfig != nil && captured.GenerationConfig.ResponseSchema == nil {
+		t.Error("GenerationConfig.ResponseSchema = nil, want the field-extraction schema")
 	}
-	if captured.ResponseFormat != nil && captured.ResponseFormat.JSONSchema.Name != FieldExtractionSchemaName {
-		t.Errorf("JSONSchema.Name = %q, want %q", captured.ResponseFormat.JSONSchema.Name, FieldExtractionSchemaName)
+	if captured.SystemInstruction == nil || len(captured.SystemInstruction.Parts) == 0 || !strings.Contains(captured.SystemInstruction.Parts[0].Text, "document field extraction") {
+		t.Errorf("SystemInstruction = %+v, want the extraction system prompt", captured.SystemInstruction)
 	}
 
-	foundUserMessage := false
-	for _, m := range captured.Messages {
-		if m.Role == "user" && m.Content == "some document text" {
-			foundUserMessage = true
+	foundUserContent := false
+	for _, c := range captured.Contents {
+		for _, p := range c.Parts {
+			if p.Text == "some document text" {
+				foundUserContent = true
+			}
 		}
 	}
-	if !foundUserMessage {
-		t.Errorf("Messages = %+v, want a user message containing the input text", captured.Messages)
+	if !foundUserContent {
+		t.Errorf("Contents = %+v, want a part containing the input text", captured.Contents)
 	}
 }
 
@@ -136,7 +162,7 @@ func TestExtractFields_EmptyFieldSet(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, `{"fields":[]}`)))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `{"fields":[]}`)))
 	}))
 	defer server.Close()
 
@@ -153,18 +179,16 @@ func TestExtractFields_EmptyFieldSet(t *testing.T) {
 	}
 }
 
-// TestExtractFields_Refusal covers the error path: a model refusal must
-// surface as a *RefusalError carrying the refusal reason, not be parsed as
-// structured content.
+// TestExtractFields_Refusal covers the error path: a model decline (surfaced
+// via a non-STOP finishReason) must produce a *RefusalError carrying the
+// reason, not be parsed as structured content.
 func TestExtractFields_Refusal(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{
-			"choices": []map[string]any{
+			"candidates": []map[string]any{
 				{
-					"message": map[string]any{
-						"content": "",
-						"refusal": "I cannot process this content",
-					},
+					"content":      map[string]any{"parts": []map[string]any{{"text": ""}}},
+					"finishReason": "SAFETY",
 				},
 			},
 		}
@@ -185,22 +209,22 @@ func TestExtractFields_Refusal(t *testing.T) {
 	if !errors.As(err, &refusalErr) {
 		t.Fatalf("error = %v (%T), want a *RefusalError", err, err)
 	}
-	if refusalErr.Reason != "I cannot process this content" {
-		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "I cannot process this content")
+	if refusalErr.Reason != "SAFETY" {
+		t.Errorf("RefusalError.Reason = %q, want %q", refusalErr.Reason, "SAFETY")
 	}
-	if !strings.Contains(err.Error(), "refused") {
-		t.Errorf("error message = %q, want it to mention the refusal", err.Error())
+	if !strings.Contains(err.Error(), "declined") {
+		t.Errorf("error message = %q, want it to mention the decline", err.Error())
 	}
 }
 
 // TestExtractFields_APIError covers the error path: a non-2xx response from
-// OpenAI must surface as a clear wrapped error including the API's error
+// Gemini must surface as a clear wrapped error including the API's error
 // message, not a panic or a silently empty result.
 func TestExtractFields_APIError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`))
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
 	}))
 	defer server.Close()
 
@@ -215,14 +239,14 @@ func TestExtractFields_APIError(t *testing.T) {
 }
 
 // TestExtractFields_MalformedStructuredContent covers a defensive error
-// path: if the model's message content is not valid JSON (should not happen
-// under strict:true, but the client must not panic if it does), ExtractFields
-// returns a clear error.
+// path: if the model's returned text is not valid JSON (should not happen
+// with a responseSchema, but the client must not panic if it does),
+// ExtractFields returns a clear error.
 func TestExtractFields_MalformedStructuredContent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(chatResponseWithContent(t, `not valid json`)))
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `not valid json`)))
 	}))
 	defer server.Close()
 
@@ -233,35 +257,35 @@ func TestExtractFields_MalformedStructuredContent(t *testing.T) {
 	}
 }
 
-// TestExtractFields_NoChoices covers a defensive error path: an OpenAI
-// response with an empty choices array must not panic on index access.
-func TestExtractFields_NoChoices(t *testing.T) {
+// TestExtractFields_NoCandidates covers a defensive error path: a Gemini
+// response with an empty candidates array must not panic on index access.
+func TestExtractFields_NoCandidates(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"choices":[]}`))
+		_, _ = w.Write([]byte(`{"candidates":[]}`))
 	}))
 	defer server.Close()
 
 	client := newTestClient(server.URL)
 	_, err := client.ExtractFields(context.Background(), "some text")
 	if err == nil {
-		t.Fatal("ExtractFields expected an error for a response with no choices, got nil")
+		t.Fatal("ExtractFields expected an error for a response with no candidates, got nil")
 	}
 }
 
 // TestExtractFields_LiveAPI is an optional, opt-in live-network test against
-// the real OpenAI API. It is skipped unless both OPENAI_API_KEY and
+// the real Gemini API. It is skipped unless both GEMINI_API_KEY and
 // EXTRACTION_LIVE_TEST are set, since no live API key is available in this
 // sandbox and the rest of this file's fake-server tests are what must run
 // unconditionally.
 func TestExtractFields_LiveAPI(t *testing.T) {
-	apiKey := os.Getenv("OPENAI_API_KEY")
+	apiKey := os.Getenv("GEMINI_API_KEY")
 	if apiKey == "" || os.Getenv("EXTRACTION_LIVE_TEST") == "" {
-		t.Skip("set OPENAI_API_KEY and EXTRACTION_LIVE_TEST=1 to run this test against the real OpenAI API")
+		t.Skip("set GEMINI_API_KEY and EXTRACTION_LIVE_TEST=1 to run this test against the real Gemini API")
 	}
 
-	client := NewOpenAIClient(apiKey)
+	client := NewGeminiClient(apiKey, DefaultModel, nil)
 	result, err := client.ExtractFields(context.Background(), "Invoice #A-42\nTotal due: $99.50\nDue date: 2026-09-01")
 	if err != nil {
 		t.Fatalf("ExtractFields against live API unexpected error: %v", err)
