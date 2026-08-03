@@ -32,37 +32,48 @@ export default function Ask() {
 
   return (
     <div>
-      <h1>Ask a question</h1>
-      <form onSubmit={handleSubmit}>
-        <div className="field-row">
-          <label htmlFor="question">Question</label>
-          <input
-            id="question"
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder="e.g. What was the total on the Acme invoice?"
-          />
-        </div>
-        <button type="submit" disabled={!question.trim() || phase === "asking"}>
+      <div className="page-intro">
+        <h1>Ask a question</h1>
+        <p>Ask in plain language and get an answer grounded in your uploaded documents.</p>
+      </div>
+
+      <div className="field-row">
+        <label htmlFor="question">Question</label>
+      </div>
+      <form onSubmit={handleSubmit} className="ask-form">
+        <input
+          id="question"
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          placeholder="e.g. What was the total on the Acme invoice?"
+        />
+        <button type="submit" className="btn-primary" disabled={!question.trim() || phase === "asking"}>
           {phase === "asking" ? "Asking…" : "Ask"}
         </button>
       </form>
 
-      {phase === "asking" && <p role="status">Thinking…</p>}
+      {phase === "asking" && (
+        <div className="pipeline">
+          <div className="pipeline-track" />
+          <p className="pipeline-label" role="status">
+            Thinking…
+          </p>
+        </div>
+      )}
 
       {phase === "ask-error" && (
-        <div className="error-box">
+        <div className="panel error-box">
           <p>{askError}</p>
         </div>
       )}
 
       {phase === "answered" && result && result.found && (
-        <div className="answer-box">
+        <div className="panel answer-box fade-in">
           <p>{result.answer}</p>
           {result.citations && result.citations.length > 0 && (
             <div>
-              <strong>Sources:</strong>
-              <ul>
+              <strong>Sources</strong>
+              <ul className="citation-list">
                 {result.citations.map((docId) => (
                   <li key={docId}>
                     <Link to={`/documents/${docId}`}>Document #{docId}</Link>
@@ -75,7 +86,7 @@ export default function Ask() {
       )}
 
       {phase === "answered" && result && !result.found && (
-        <div className="no-answer-box">
+        <div className="panel no-answer-box fade-in">
           <p>{result.answer || "No relevant information found in the uploaded documents."}</p>
         </div>
       )}

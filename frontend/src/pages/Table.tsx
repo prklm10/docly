@@ -26,6 +26,11 @@ export default function Table() {
 
   const [sort, setSort] = useState("-created_at");
 
+  // Bumped on every successful load so the table can be re-keyed and replay
+  // its fade-in transition whenever the visible rows change (initial load,
+  // filter submit/clear, or sort click) -- not just on first mount.
+  const [loadVersion, setLoadVersion] = useState(0);
+
   // The set of field names is derived from whatever documents are currently
   // loaded -- fields are LLM-inferred per document, there is no fixed
   // schema to draw a dropdown from ahead of time.
@@ -56,6 +61,7 @@ export default function Table() {
         if (loadIdRef.current !== loadId) return;
         setDocuments(result.documents);
         setLoadState("loaded");
+        setLoadVersion((v) => v + 1);
         setKnownFieldNames((prev) => {
           const names = new Set(prev);
           for (const doc of result.documents) {
@@ -113,7 +119,10 @@ export default function Table() {
 
   return (
     <div>
-      <h1>Documents</h1>
+      <div className="page-intro">
+        <h1>Documents</h1>
+        <p>Browse every uploaded document, filter by an extracted field, and sort the list.</p>
+      </div>
 
       <form onSubmit={handleFilterSubmit} className="filter-form">
         <label htmlFor="filter-field">Field</label>
@@ -136,7 +145,7 @@ export default function Table() {
           onChange={(e) => setFilterValue(e.target.value)}
           placeholder="Value to match"
         />
-        <button type="submit" disabled={!filterField || !filterValue}>
+        <button type="submit" className="btn-primary" disabled={!filterField || !filterValue}>
           Filter
         </button>
         {isFiltered && (
@@ -149,39 +158,52 @@ export default function Table() {
       {loadState === "loading" && <p role="status">Loading documents…</p>}
 
       {loadState === "load-error" && (
-        <div className="error-box">
+        <div className="panel error-box">
           <p>{loadError}</p>
         </div>
       )}
 
       {loadState === "loaded" && !hasDocuments && !isFiltered && (
-        <p>
-          No documents yet. <Link to="/">Upload one to get started.</Link>
-        </p>
+        <div className="empty-state">
+          <p>
+            No documents yet. <Link to="/">Upload one to get started.</Link>
+          </p>
+        </div>
       )}
 
       {loadState === "loaded" && !hasDocuments && isFiltered && (
-        <p>No documents match that filter. Try a different field or value.</p>
+        <div className="empty-state">
+          <p>No documents match that filter. Try a different field or value.</p>
+        </div>
       )}
 
       {loadState === "loaded" && hasDocuments && (
-        <table className="documents-table">
+        <table className="documents-table fade-in" key={loadVersion}>
           <thead>
             <tr>
-              {BASE_SORT_COLUMNS.map((col) => (
-                <th key={col.key}>
-                  <button
-                    type="button"
-                    className="sort-header"
-                    onClick={() => handleSortClick(col.key)}
+              {BASE_SORT_COLUMNS.map((col) => {
+                const isActiveSort = sortColumn === col.key;
+                return (
+                  <th
+                    key={col.key}
+                    scope="col"
+                    aria-sort={isActiveSort ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}
                   >
-                    {col.label}
-                    {sortColumn === col.key ? (sortDirection === "asc" ? " ▲" : " ▼") : ""}
-                  </button>
-                </th>
-              ))}
+                    <button
+                      type="button"
+                      className="sort-header"
+                      onClick={() => handleSortClick(col.key)}
+                    >
+                      {col.label}
+                      {isActiveSort ? (sortDirection === "asc" ? " ▲" : " ▼") : ""}
+                    </button>
+                  </th>
+                );
+              })}
               {extraFieldColumns.map((name) => (
-                <th key={name}>{name}</th>
+                <th key={name} scope="col">
+                  {name}
+                </th>
               ))}
             </tr>
           </thead>
