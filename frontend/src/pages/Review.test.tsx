@@ -120,7 +120,7 @@ describe("Review page", () => {
       expect(screen.queryByText(/taking longer than expected/i)).not.toBeInTheDocument();
 
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(180_000);
       });
 
       expect(screen.getByText(/taking longer than expected/i)).toBeInTheDocument();
@@ -132,6 +132,75 @@ describe("Review page", () => {
       });
 
       expect(mockedRetryDocument).toHaveBeenCalledWith(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("polls GET /documents/{id}/fields and picks up the ready status once the backend finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      mockedGetDocumentFields
+        .mockResolvedValueOnce(makeFields({ status: "processing", fields: {} }))
+        .mockResolvedValueOnce(makeFields({ status: "processing", fields: {} }))
+        .mockResolvedValueOnce(makeFields({ status: "processing", fields: {} }))
+        .mockResolvedValueOnce(
+          makeFields({ status: "ready", fields: { vendor: "Acme Corp" } }),
+        );
+
+      renderReview();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText(/still processing/i)).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(screen.getByText(/still processing/i)).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+
+      expect(screen.getByLabelText("vendor")).toBeInTheDocument();
+      expect(mockedGetDocumentFields).toHaveBeenCalledWith(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops polling once the component is unmounted, proving the interval doesn't leak", async () => {
+    vi.useFakeTimers();
+    try {
+      mockedGetDocumentFields.mockResolvedValue(
+        makeFields({ status: "processing", fields: {} }),
+      );
+
+      const { unmount } = renderReview();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Let a couple of poll ticks happen before unmounting.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      const callsBeforeUnmount = mockedGetDocumentFields.mock.calls.length;
+      expect(callsBeforeUnmount).toBeGreaterThan(0);
+
+      unmount();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      expect(mockedGetDocumentFields).toHaveBeenCalledTimes(callsBeforeUnmount);
     } finally {
       vi.useRealTimers();
     }

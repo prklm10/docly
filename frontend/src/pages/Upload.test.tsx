@@ -4,12 +4,13 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import Upload from "./Upload";
 import * as apiClient from "../api/client";
-import type { Document } from "../api/client";
+import type { Document, DocumentFields } from "../api/client";
 
 vi.mock("../api/client");
 
 const mockedUploadDocument = vi.mocked(apiClient.uploadDocument);
 const mockedRetryDocument = vi.mocked(apiClient.retryDocument);
+const mockedGetDocumentFields = vi.mocked(apiClient.getDocumentFields);
 
 function renderUpload() {
   return render(
@@ -34,6 +35,15 @@ function makeDocument(overrides: Partial<Document> = {}): Document {
     status: "processing",
     fields: {},
     created_at: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function makeFields(overrides: Partial<DocumentFields> = {}): DocumentFields {
+  return {
+    document_id: 1,
+    status: "processing",
+    fields: {},
     ...overrides,
   };
 }
@@ -72,6 +82,9 @@ describe("Upload page", () => {
     expect(
       screen.getByRole("link", { name: /view \/ edit extracted fields/i }),
     ).toHaveAttribute("href", "/documents/1");
+    // No polling needed -- the upload response already carried the final
+    // status, so getDocumentFields should never have been called.
+    expect(mockedGetDocumentFields).not.toHaveBeenCalled();
   });
 
   it("shows a failed extraction with its error message, not blank", async () => {
@@ -114,10 +127,58 @@ describe("Upload page", () => {
     );
   });
 
+  it("polls GET /documents/{id}/fields and picks up the ready status once the backend finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      mockedUploadDocument.mockResolvedValue(makeDocument({ status: "processing" }));
+      mockedGetDocumentFields
+        .mockResolvedValueOnce(makeFields({ status: "processing" }))
+        .mockResolvedValueOnce(makeFields({ status: "processing" }))
+        .mockResolvedValueOnce(
+          makeFields({ status: "ready", fields: { total: "$100.00" } }),
+        );
+
+      renderUpload();
+      const file = new File(["hello"], "invoice.pdf", { type: "application/pdf" });
+      const input = screen.getByLabelText(/choose file/i);
+
+      await act(async () => {
+        fireEvent.change(input, { target: { files: [file] } });
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^upload$/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByText(/usually takes under a minute/i)).toBeInTheDocument();
+
+      // Two poll ticks still processing...
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(screen.getByText(/usually takes under a minute/i)).toBeInTheDocument();
+
+      // Third tick reports ready.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+
+      expect(screen.getByText(/extraction complete/i)).toBeInTheDocument();
+      expect(screen.getByText("$100.00")).toBeInTheDocument();
+      expect(mockedGetDocumentFields).toHaveBeenCalledWith(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows 'taking longer than expected' with a retry action for a document stuck in processing", async () => {
     vi.useFakeTimers();
     try {
       mockedUploadDocument.mockResolvedValue(makeDocument({ status: "processing" }));
+      mockedGetDocumentFields.mockResolvedValue(makeFields({ status: "processing" }));
       mockedRetryDocument.mockResolvedValue(
         makeDocument({ status: "ready", fields: {} }),
       );
@@ -134,10 +195,10 @@ describe("Upload page", () => {
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      expect(screen.getByText(/still processing/i)).toBeInTheDocument();
+      expect(screen.getByText(/usually takes under a minute/i)).toBeInTheDocument();
 
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(180_000);
       });
 
       expect(screen.getByText(/taking longer than expected/i)).toBeInTheDocument();
@@ -150,6 +211,47 @@ describe("Upload page", () => {
       });
 
       expect(mockedRetryDocument).toHaveBeenCalledWith(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops polling once the component is unmounted, proving the interval doesn't leak", async () => {
+    vi.useFakeTimers();
+    try {
+      mockedUploadDocument.mockResolvedValue(makeDocument({ status: "processing" }));
+      mockedGetDocumentFields.mockResolvedValue(makeFields({ status: "processing" }));
+
+      const { unmount } = renderUpload();
+      const file = new File(["hello"], "slow.pdf", { type: "application/pdf" });
+      const input = screen.getByLabelText(/choose file/i);
+
+      await act(async () => {
+        fireEvent.change(input, { target: { files: [file] } });
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^upload$/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Let a couple of poll ticks happen before unmounting.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      const callsBeforeUnmount = mockedGetDocumentFields.mock.calls.length;
+      expect(callsBeforeUnmount).toBeGreaterThan(0);
+
+      unmount();
+
+      // Advance well past several more poll intervals -- if the interval
+      // weren't cleared on unmount, this would trigger more calls (and, in
+      // an unguarded implementation, a "set state on unmounted component"
+      // warning/crash).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      expect(mockedGetDocumentFields).toHaveBeenCalledTimes(callsBeforeUnmount);
     } finally {
       vi.useRealTimers();
     }

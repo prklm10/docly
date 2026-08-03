@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { useParams } from "react-router-dom";
 import { getDocumentFields, updateDocumentFields, retryDocument } from "../api/client";
 import type { DocumentFields } from "../api/client";
 
-/** Same stuck-processing threshold as the Upload page (see plan: "same
- * 'taking longer than expected' pattern as Upload"). */
-const STUCK_THRESHOLD_MS = 15_000;
+/** Same polling cadence and stuck-processing ceiling as the Upload page --
+ * see Upload.tsx for the rationale (polling is the primary completion
+ * signal now that uploads/retries return immediately). */
+const POLL_INTERVAL_MS = 2_000;
+const STUCK_THRESHOLD_MS = 180_000;
 
 type LoadState = "loading" | "loaded" | "load-error";
 
@@ -24,7 +26,10 @@ export default function Review() {
   const [stuck, setStuck] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Bumped on every manual retry so the poll effect below tears down and
+  // re-arms even when status/id haven't changed (e.g. retrying a document
+  // that's still reported as "processing").
+  const [pollGeneration, setPollGeneration] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,21 +60,39 @@ export default function Review() {
     };
   }, [documentId]);
 
+  // Poll GET /documents/{id}/fields while the document is processing, until
+  // it reaches "ready" or "failed". Cleans up on unmount and whenever a new
+  // poll sequence starts. The `cancelled` flag guards every setState inside
+  // the interval callback so a request that resolves after teardown
+  // (including React 19 StrictMode's dev-mode double-invoke) is a no-op.
   useEffect(() => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (data?.status === "processing") {
-      setStuck(false);
-      timerRef.current = setTimeout(() => setStuck(true), STUCK_THRESHOLD_MS);
-    } else {
-      setStuck(false);
-    }
+    if (!data || data.status !== "processing") return;
+
+    let cancelled = false;
+    const docId = data.document_id;
+    const startedAt = Date.now();
+    setStuck(false);
+
+    const intervalId = setInterval(async () => {
+      try {
+        const result = await getDocumentFields(docId);
+        if (cancelled) return;
+        setData(result);
+        if (result.status !== "processing") {
+          setFormValues(result.fields);
+        } else if (Date.now() - startedAt >= STUCK_THRESHOLD_MS && !cancelled) {
+          setStuck(true);
+        }
+      } catch {
+        // Transient network hiccup -- keep polling, the next tick will retry.
+      }
+    }, POLL_INTERVAL_MS);
+
     return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
+      cancelled = true;
+      clearInterval(intervalId);
     };
-  }, [data?.status]);
+  }, [data?.status, data?.document_id, pollGeneration]);
 
   async function handleRetry() {
     if (!data) return;
@@ -85,6 +108,7 @@ export default function Review() {
       });
       setFormValues(updated.fields);
       setStuck(false);
+      setPollGeneration((n) => n + 1);
     } catch (err) {
       setRetryError(err instanceof Error ? err.message : "Retry failed");
     } finally {
@@ -115,31 +139,41 @@ export default function Review() {
   }
 
   if (loadState === "load-error" || !data) {
-    return <div className="error-box">{loadError ?? "Document not found."}</div>;
+    return (
+      <div className="panel error-box">
+        <p>{loadError ?? "Document not found."}</p>
+      </div>
+    );
   }
 
   return (
-    <div>
+    <section>
       <h1>Document #{data.document_id}</h1>
-      <span className={`status-badge status-${data.status}`}>{data.status}</span>
+      <p>
+        <span className={`status-badge status-${data.status}`}>{data.status}</span>
+      </p>
 
-      {data.status === "processing" && (
-        <div>
-          <p role="status">This document is still processing.</p>
-          {stuck && (
-            <div className="error-box">
-              <p>Taking longer than expected…</p>
-              <button onClick={handleRetry} disabled={retrying}>
-                {retrying ? "Retrying…" : "Retry"}
-              </button>
-              {retryError && <p>{retryError}</p>}
-            </div>
-          )}
+      {data.status === "processing" && !stuck && (
+        <section className="pipeline">
+          <p className="pipeline-label" role="status">
+            This document is still processing — this usually takes under a minute.
+          </p>
+          <div className="pipeline-track" />
+        </section>
+      )}
+
+      {data.status === "processing" && stuck && (
+        <div className="panel error-box">
+          <p>Taking longer than expected…</p>
+          <button onClick={handleRetry} disabled={retrying}>
+            {retrying ? "Retrying…" : "Retry"}
+          </button>
+          {retryError && <p>{retryError}</p>}
         </div>
       )}
 
       {data.status === "failed" && (
-        <div className="error-box">
+        <div className="panel error-box">
           <p>{data.error_message ?? "Extraction failed."}</p>
           <button onClick={handleRetry} disabled={retrying}>
             {retrying ? "Retrying…" : "Retry"}
@@ -149,9 +183,10 @@ export default function Review() {
       )}
 
       {data.status === "ready" && (
-        <form onSubmit={handleSave}>
+        <form onSubmit={handleSave} className="fade-in">
+          <h2>Extracted fields</h2>
           {Object.keys(formValues).length === 0 && (
-            <p>No fields were extracted from this document.</p>
+            <p className="field-list-empty">No fields were extracted from this document.</p>
           )}
           {Object.entries(formValues).map(([key, value]) => (
             <div className="field-row" key={key}>
@@ -165,13 +200,17 @@ export default function Review() {
               />
             </div>
           ))}
-          <button type="submit" disabled={saving}>
+          <button type="submit" className="btn-primary" disabled={saving}>
             {saving ? "Saving…" : "Save"}
           </button>
           {saved && <p role="status">Saved.</p>}
-          {saveError && <div className="error-box">{saveError}</div>}
+          {saveError && (
+            <div className="panel error-box">
+              <p>{saveError}</p>
+            </div>
+          )}
         </form>
       )}
-    </div>
+    </section>
   );
 }
