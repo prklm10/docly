@@ -309,6 +309,19 @@ func (f *blockingExtractionClient) ExtractFields(_ context.Context, _ string) (*
 
 var _ extraction.Client = (*blockingExtractionClient)(nil)
 
+// panickingExtractionClient panics inside ExtractFields — used by
+// TestUpload_BackgroundPipelinePanicRecovered_MarksDocumentFailed to prove
+// Handler.runPipelineInBackground's recover() actually catches an unexpected
+// panic from anywhere in the pipeline rather than letting it crash the
+// process.
+type panickingExtractionClient struct{}
+
+func (panickingExtractionClient) ExtractFields(_ context.Context, _ string) (*extraction.Result, error) {
+	panic("simulated panic from extraction client")
+}
+
+var _ extraction.Client = panickingExtractionClient{}
+
 // succeedingExtractionClient returns a fakeExtractionClient that always
 // succeeds with a small, plausible set of extracted fields — used by tests
 // that only care about the upload/extraction flow reaching completion, not
@@ -404,18 +417,36 @@ func succeedingChunkStore() *fakeChunkStore {
 	return &fakeChunkStore{}
 }
 
+// syncRunAsync is the test override for Handler.runAsync: it runs fn
+// synchronously, in the caller's goroutine, rather than spawning a new one.
+// Since Upload/Retry now write their HTTP response *before* calling
+// h.runAsync (see runPipelineInBackground), using this override means that by
+// the time Upload/Retry's test call returns, the background pipeline has
+// already completed and the store reflects its final state — deterministic,
+// no sleeping or polling required — even though the already-written response
+// body still (correctly) shows status=processing, matching production
+// behavior. Tests that need the pipeline's outcome assert against the store
+// directly (e.g. store.GetByID) after the handler call returns, rather than
+// against the immediate response body.
+func syncRunAsync(fn func()) { fn() }
+
 // newTestHandler builds a Handler wired with the given store and
 // extractionClient, plus succeeding embeddings fakes by default — the U4
 // pipeline stage that runs after every successful extraction in Upload/Retry
 // needs *some* embeddingsClient/chunkStore or it would nil-panic, and most
 // tests (everything except U4's own error-path tests) only care about the
 // extraction-stage behavior, so a succeeding default keeps them focused.
+//
+// runAsync defaults to syncRunAsync (see its doc comment) so pipeline-outcome
+// assertions are deterministic without sleeping or polling; the one test that
+// needs to prove the async behavior itself is real overrides it directly.
 func newTestHandler(store DocumentStore, extractionClient extraction.Client) *Handler {
 	return &Handler{
 		store:            store,
 		extractionClient: extractionClient,
 		embeddingsClient: succeedingEmbeddingsClient(),
 		chunkStore:       succeedingChunkStore(),
+		runAsync:         syncRunAsync,
 	}
 }
 
@@ -487,6 +518,22 @@ func decodeDocument(t *testing.T, rec *httptest.ResponseRecorder) *Document {
 	return &doc
 }
 
+// mustGetDoc fetches document id from store, failing the test on error. Used
+// after an Upload/Retry call made with runAsync: syncRunAsync (the default —
+// see newTestHandler) to read the document's post-pipeline state: the
+// immediate HTTP response only ever carries the pre-pipeline status=processing
+// document (see Upload/Retry's doc comments), so tests that care about the
+// pipeline's eventual outcome (ready/failed, persisted fields, etc.) must look
+// here instead of at the decoded response body.
+func mustGetDoc(t *testing.T, store *fakeStore, id int64) *Document {
+	t.Helper()
+	doc, err := store.GetByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("store.GetByID(%d): %v", id, err)
+	}
+	return doc
+}
+
 // TestUpload_PDF_HappyPath covers: valid PDF upload -> text extracted,
 // document row created with extracted raw_text.
 func TestUpload_PDF_HappyPath(t *testing.T) {
@@ -506,9 +553,12 @@ func TestUpload_PDF_HappyPath(t *testing.T) {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 
+	// The immediate response is the just-created document (status=processing,
+	// no fields yet) — the pipeline runs in the background afterward and is
+	// not waited on before responding.
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
 	if doc.RawText == nil || strings.TrimSpace(*doc.RawText) == "" {
 		t.Errorf("RawText is empty, want extracted PDF text")
@@ -516,12 +566,20 @@ func TestUpload_PDF_HappyPath(t *testing.T) {
 	if store.processingCalls != 1 || store.failedCalls != 0 {
 		t.Errorf("store calls: processing=%d failed=%d, want processing=1 failed=0", store.processingCalls, store.failedCalls)
 	}
-	// U3+U4 happy path: the LLM field extraction stage's proposed fields
-	// must be persisted, and the document reaches status=ready only once
-	// the U4 embeddings stage (chunk -> batch-embed -> persist) has also
-	// succeeded, per the plan's Key Technical Decisions.
-	if doc.Fields["detected_field"] != "detected_value" {
-		t.Errorf("Fields = %v, want it to contain the extraction client's proposed field", doc.Fields)
+
+	// runAsync: syncRunAsync (the newTestHandler default) means the
+	// background pipeline has already completed by the time Upload returned
+	// above — assert its outcome against the store. U3+U4 happy path: the LLM
+	// field extraction stage's proposed fields must be persisted, and the
+	// document reaches status=ready only once the U4 embeddings stage
+	// (chunk -> batch-embed -> persist) has also succeeded, per the plan's Key
+	// Technical Decisions.
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusReady)
+	}
+	if final.Fields["detected_field"] != "detected_value" {
+		t.Errorf("Fields = %v, want it to contain the extraction client's proposed field", final.Fields)
 	}
 	if store.persistFieldsCalls != 1 {
 		t.Errorf("persistFieldsCalls = %d, want 1", store.persistFieldsCalls)
@@ -549,12 +607,20 @@ func TestUpload_DOCX_HappyPath(t *testing.T) {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 
+	// RawText is set synchronously (text extraction happens before the
+	// response is written); the pipeline's status transitions happen in the
+	// background afterward — see mustGetDoc's doc comment.
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
 	if doc.RawText == nil || !strings.Contains(*doc.RawText, "Lorem ipsum") {
 		t.Errorf("RawText = %v, want it to contain %q", doc.RawText, "Lorem ipsum")
+	}
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusReady)
 	}
 }
 
@@ -574,11 +640,16 @@ func TestUpload_TXT_HappyPath(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
 	if doc.RawText == nil || *doc.RawText != string(content) {
 		t.Errorf("RawText = %v, want %q", doc.RawText, string(content))
+	}
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusReady)
 	}
 }
 
@@ -604,8 +675,13 @@ func TestUpload_SizeCap_ExactlyAtCapSucceeds(t *testing.T) {
 		t.Fatalf("status = %d, want %d for a body exactly at the size cap (body: %.200s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusReady)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
+	}
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusReady)
 	}
 }
 
@@ -721,6 +797,125 @@ func TestUpload_MissingFileField(t *testing.T) {
 	}
 }
 
+// TestUpload_RespondsBeforeBackgroundPipelineCompletes proves the async
+// behavior itself is real, not merely that the refactored pipeline still
+// produces the same eventual outcome: Upload's HTTP response is written and
+// returned — with status=processing, before any pipeline stage has run —
+// while the extraction+embeddings pipeline is still genuinely in flight in a
+// separate goroutine.
+//
+// Unlike every other test in this file (which overrides runAsync with
+// syncRunAsync purely so pipeline-outcome assertions are deterministic), this
+// test overrides runAsync with a real `go fn()` — production's actual
+// behavior — plus a channel closed once fn returns, so the test can wait for
+// background completion deterministically (a bounded select) rather than
+// sleeping or polling. A blockingExtractionClient holds the pipeline
+// genuinely stuck inside its extraction call until the test explicitly
+// unblocks it, which is what lets the test prove Upload already responded
+// while that call was still blocked — a true async race, not a guess about
+// scheduling.
+func TestUpload_RespondsBeforeBackgroundPipelineCompletes(t *testing.T) {
+	content := []byte("Invoice #1\nTotal: $1.00\n")
+
+	store := &fakeStore{}
+	extractionClient := &blockingExtractionClient{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+		result:  &extraction.Result{Fields: map[string]string{"invoice_number": "1"}},
+	}
+
+	pipelineDone := make(chan struct{})
+	h := &Handler{
+		store:            store,
+		extractionClient: extractionClient,
+		embeddingsClient: succeedingEmbeddingsClient(),
+		chunkStore:       succeedingChunkStore(),
+		runAsync: func(fn func()) {
+			go func() {
+				fn()
+				close(pipelineDone)
+			}()
+		},
+	}
+
+	req := buildMultipartRequest(t, "invoice.txt", content)
+	rec := httptest.NewRecorder()
+
+	// Upload must return here without waiting on the pipeline — its response
+	// is already fully written by this point.
+	h.Upload(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusProcessing {
+		t.Errorf("Status = %q, want %q (Upload must respond before the background pipeline has run)", doc.Status, StatusProcessing)
+	}
+
+	// Prove the pipeline really is still running concurrently at this point,
+	// not already finished before we even got here: wait for it to have
+	// genuinely entered (and become blocked inside) the extraction stage,
+	// then confirm it has NOT yet signaled completion.
+	select {
+	case <-extractionClient.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the background pipeline to enter the extraction stage")
+	}
+	select {
+	case <-pipelineDone:
+		t.Fatal("background pipeline already finished — it should still be blocked in the extraction stage, proving Upload did not wait for it")
+	default:
+	}
+
+	close(extractionClient.unblock)
+
+	select {
+	case <-pipelineDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the background pipeline to finish after unblocking it")
+	}
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusReady)
+	}
+}
+
+// TestUpload_BackgroundPipelinePanicRecovered_MarksDocumentFailed proves
+// runPipelineInBackground's recover() actually works: an unexpected panic
+// anywhere in the pipeline (simulated here via panickingExtractionClient)
+// must not crash the test process, and must leave the document visibly
+// status=failed with a message noting the recovered panic — never stuck
+// silently in status=processing forever.
+func TestUpload_BackgroundPipelinePanicRecovered_MarksDocumentFailed(t *testing.T) {
+	content := []byte("Invoice #1\nTotal: $1.00\n")
+
+	store := &fakeStore{}
+	h := newTestHandler(store, panickingExtractionClient{})
+
+	req := buildMultipartRequest(t, "invoice.txt", content)
+	rec := httptest.NewRecorder()
+
+	h.Upload(rec, req) // must not crash even though the background pipeline panics
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	doc := decodeDocument(t, rec)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
+	}
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusFailed {
+		t.Errorf("final Status = %q, want %q (a panic in the background pipeline must mark the document failed, not crash the process or leave it stuck processing)", final.Status, StatusFailed)
+	}
+	if final.ErrorMessage == nil || !strings.Contains(*final.ErrorMessage, "simulated panic") {
+		t.Errorf("ErrorMessage = %v, want it to mention the recovered panic", final.ErrorMessage)
+	}
+}
+
 // --- U3: LLM structured field extraction + review/edit API ---
 
 // TestUpload_ExtractionError_MarksDocumentFailed covers the error path: the
@@ -742,11 +937,16 @@ func TestUpload_ExtractionError_MarksDocumentFailed(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusFailed {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusFailed)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
-	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "declined") {
-		t.Errorf("ErrorMessage = %v, want it to mention the refusal", doc.ErrorMessage)
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusFailed {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusFailed)
+	}
+	if final.ErrorMessage == nil || !strings.Contains(*final.ErrorMessage, "declined") {
+		t.Errorf("ErrorMessage = %v, want it to mention the refusal", final.ErrorMessage)
 	}
 	if store.markFailedCalls != 1 {
 		t.Errorf("markFailedCalls = %d, want 1", store.markFailedCalls)
@@ -775,14 +975,19 @@ func TestUpload_ExtractionEmptyFieldSet_NotTreatedAsFailure(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Errorf("Status = %q, want %q (an empty field set is a successful extraction, not a failure, and the U4 stage still succeeds)", doc.Status, StatusReady)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
-	if doc.Fields == nil {
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q (an empty field set is a successful extraction, not a failure, and the U4 stage still succeeds)", final.Status, StatusReady)
+	}
+	if final.Fields == nil {
 		t.Error("Fields is nil, want a non-nil empty object")
 	}
-	if len(doc.Fields) != 0 {
-		t.Errorf("Fields = %v, want empty", doc.Fields)
+	if len(final.Fields) != 0 {
+		t.Errorf("Fields = %v, want empty", final.Fields)
 	}
 	if store.markFailedCalls != 0 {
 		t.Errorf("markFailedCalls = %d, want 0", store.markFailedCalls)
@@ -810,7 +1015,7 @@ func TestUpload_MultiParagraphDocument_ProducesMultipleChunksViaSingleBatchedCal
 	store := &fakeStore{}
 	embClient := &fakeEmbeddingsClient{}
 	chunkStore := &fakeChunkStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore, runAsync: syncRunAsync}
 
 	req := buildMultipartRequest(t, "report.txt", content)
 	rec := httptest.NewRecorder()
@@ -821,8 +1026,12 @@ func TestUpload_MultiParagraphDocument_ProducesMultipleChunksViaSingleBatchedCal
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Fatalf("Status = %q, want %q (body: %s)", doc.Status, StatusReady, rec.Body.String())
+	if doc.Status != StatusProcessing {
+		t.Fatalf("immediate response Status = %q, want %q (body: %s)", doc.Status, StatusProcessing, rec.Body.String())
+	}
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Fatalf("final Status = %q, want %q", final.Status, StatusReady)
 	}
 
 	if embClient.calls != 1 {
@@ -858,7 +1067,7 @@ func TestUpload_ShortDocument_ProducesExactlyOneChunk(t *testing.T) {
 	store := &fakeStore{}
 	embClient := &fakeEmbeddingsClient{}
 	chunkStore := &fakeChunkStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore, runAsync: syncRunAsync}
 
 	req := buildMultipartRequest(t, "short.txt", content)
 	rec := httptest.NewRecorder()
@@ -869,8 +1078,12 @@ func TestUpload_ShortDocument_ProducesExactlyOneChunk(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Fatalf("Status = %q, want %q (body: %s)", doc.Status, StatusReady, rec.Body.String())
+	if doc.Status != StatusProcessing {
+		t.Fatalf("immediate response Status = %q, want %q (body: %s)", doc.Status, StatusProcessing, rec.Body.String())
+	}
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Fatalf("final Status = %q, want %q", final.Status, StatusReady)
 	}
 
 	if len(embClient.lastInputs) != 1 {
@@ -892,7 +1105,7 @@ func TestUpload_EmbeddingsAPIError_MarksDocumentFailed(t *testing.T) {
 	store := &fakeStore{}
 	embClient := &fakeEmbeddingsClient{err: errors.New("embeddings: gemini api error (status 500): transient failure")}
 	chunkStore := &fakeChunkStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore, runAsync: syncRunAsync}
 
 	req := buildMultipartRequest(t, "invoice.txt", content)
 	rec := httptest.NewRecorder()
@@ -903,11 +1116,16 @@ func TestUpload_EmbeddingsAPIError_MarksDocumentFailed(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusFailed {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusFailed)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
-	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "transient failure") {
-		t.Errorf("ErrorMessage = %v, want it to mention the embeddings API failure", doc.ErrorMessage)
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusFailed {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusFailed)
+	}
+	if final.ErrorMessage == nil || !strings.Contains(*final.ErrorMessage, "transient failure") {
+		t.Errorf("ErrorMessage = %v, want it to mention the embeddings API failure", final.ErrorMessage)
 	}
 	if chunkStore.saveCalls != 0 {
 		t.Errorf("chunk store SaveChunks calls = %d, want 0 (no partial chunks persisted on an embeddings API failure)", chunkStore.saveCalls)
@@ -933,7 +1151,7 @@ func TestUpload_EmbeddingWrongDimension_MarksDocumentFailed(t *testing.T) {
 	store := &fakeStore{}
 	embClient := &fakeEmbeddingsClient{vectors: [][]float32{make([]float32, 42)}} // wrong dimension
 	chunkStore := &fakeChunkStore{}
-	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore}
+	h := &Handler{store: store, extractionClient: succeedingExtractionClient(), embeddingsClient: embClient, chunkStore: chunkStore, runAsync: syncRunAsync}
 
 	req := buildMultipartRequest(t, "invoice.txt", content)
 	rec := httptest.NewRecorder()
@@ -944,11 +1162,16 @@ func TestUpload_EmbeddingWrongDimension_MarksDocumentFailed(t *testing.T) {
 	}
 
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusFailed {
-		t.Errorf("Status = %q, want %q", doc.Status, StatusFailed)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
-	if doc.ErrorMessage == nil || !strings.Contains(*doc.ErrorMessage, "dimension") {
-		t.Errorf("ErrorMessage = %v, want it to mention the embedding dimension mismatch", doc.ErrorMessage)
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusFailed {
+		t.Errorf("final Status = %q, want %q", final.Status, StatusFailed)
+	}
+	if final.ErrorMessage == nil || !strings.Contains(*final.ErrorMessage, "dimension") {
+		t.Errorf("ErrorMessage = %v, want it to mention the embedding dimension mismatch", final.ErrorMessage)
 	}
 	if chunkStore.saveCalls != 0 {
 		t.Errorf("chunk store SaveChunks calls = %d, want 0 (a wrong-dimension embedding must be caught before any DB insert is attempted)", chunkStore.saveCalls)
@@ -1080,15 +1303,22 @@ func TestRetry_FailedDocument_ReRunsExtraction(t *testing.T) {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
 	}
 
+	// Immediate response: the just-claimed document, status=processing — the
+	// pipeline runs in the background afterward.
 	doc := decodeDocument(t, rec)
-	if doc.Status != StatusReady {
-		t.Errorf("Status = %q, want %q (retry recovers a failed document all the way to ready once both stages succeed)", doc.Status, StatusReady)
+	if doc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q", doc.Status, StatusProcessing)
 	}
-	if doc.ErrorMessage != nil {
-		t.Errorf("ErrorMessage = %v, want nil after a successful retry", doc.ErrorMessage)
+
+	final := mustGetDoc(t, store, doc.ID)
+	if final.Status != StatusReady {
+		t.Errorf("final Status = %q, want %q (retry recovers a failed document all the way to ready once both stages succeed)", final.Status, StatusReady)
 	}
-	if doc.Fields["invoice_number"] != "999" || doc.Fields["total"] != "10.00" {
-		t.Errorf("Fields = %v, want the re-run extraction's proposed fields", doc.Fields)
+	if final.ErrorMessage != nil {
+		t.Errorf("ErrorMessage = %v, want nil after a successful retry", final.ErrorMessage)
+	}
+	if final.Fields["invoice_number"] != "999" || final.Fields["total"] != "10.00" {
+		t.Errorf("Fields = %v, want the re-run extraction's proposed fields", final.Fields)
 	}
 	if extractionClient.calls != 1 {
 		t.Errorf("extraction client calls = %d, want 1", extractionClient.calls)
@@ -1281,9 +1511,18 @@ func TestRunExtractionStage_ExtractionFailsAndMarkFailedAlsoFails(t *testing.T) 
 
 // TestRetry_MarkFailedAlsoFails_ReturnsFailedStatusAndStopsPipeline covers
 // Finding 3 end-to-end through the Retry handler: when the re-run extraction
-// stage fails and the store's MarkFailed write also fails, the HTTP response
-// must still report status=failed (not a stale "processing"), and the
-// embeddings stage (and its MarkReady) must never run on top of it.
+// stage fails and the store's MarkFailed write also fails, the embeddings
+// stage (and its MarkReady) must never run on top of it — proving
+// runPipelineInBackground's doc.Status != StatusFailed gate correctly sees
+// the forceFailed in-memory override and stops, even though (per Finding 3's
+// premise) the DB write recording the failure did not itself land. The
+// immediate HTTP response is asserted separately: per the new async contract
+// it reports the claimed document's pre-pipeline status=processing, not the
+// eventual outcome — and here, uniquely, that eventual outcome is *only*
+// ever visible in-memory inside the (now backgrounded) pipeline goroutine,
+// never in the store, since MarkFailed's own failure means nothing durable
+// gets written either; TestRunExtractionStage_ExtractionFailsAndMarkFailedAlsoFails
+// is what directly proves that in-memory forced-failed value's shape.
 func TestRetry_MarkFailedAlsoFails_ReturnsFailedStatusAndStopsPipeline(t *testing.T) {
 	store := &fakeStore{markFailedErr: errors.New("documents: db connection reset")}
 	rawText := "Invoice #1\nTotal: $1.00"
@@ -1300,20 +1539,32 @@ func TestRetry_MarkFailedAlsoFails_ReturnsFailedStatusAndStopsPipeline(t *testin
 	extractionClient := &fakeExtractionClient{err: errors.New("extraction: gemini api error (status 500): transient failure")}
 	embClient := &fakeEmbeddingsClient{}
 	chunkStore := &fakeChunkStore{}
-	h := &Handler{store: store, extractionClient: extractionClient, embeddingsClient: embClient, chunkStore: chunkStore}
+	h := &Handler{store: store, extractionClient: extractionClient, embeddingsClient: embClient, chunkStore: chunkStore, runAsync: syncRunAsync}
 
 	req := requestWithIDParam(t, http.MethodPost, "/documents/1/retry", "1", nil)
 	rec := httptest.NewRecorder()
 	h.Retry(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d (the handler still returns the document, just correctly marked failed; body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		t.Fatalf("status = %d, want %d (the handler still returns the claimed document; body: %s)", rec.Code, http.StatusOK, rec.Body.String())
 	}
 
-	doc := decodeDocument(t, rec)
-	if doc.Status != StatusFailed {
-		t.Errorf("Status = %q, want %q even though MarkFailed's DB write itself failed", doc.Status, StatusFailed)
+	// The immediate response reflects the claimed-but-not-yet-processed
+	// document (status=processing) — the background pipeline's outcome is not
+	// waited on before responding.
+	respDoc := decodeDocument(t, rec)
+	if respDoc.Status != StatusProcessing {
+		t.Errorf("immediate response Status = %q, want %q (pipeline outcome isn't known yet at response time)", respDoc.Status, StatusProcessing)
 	}
+
+	// runAsync: syncRunAsync means the background pipeline has already run to
+	// completion by the time Retry returned above — MarkFailed was attempted
+	// (and, per this test's setup, itself failed to persist)...
+	if store.markFailedCalls != 1 {
+		t.Errorf("markFailedCalls = %d, want 1", store.markFailedCalls)
+	}
+	// ...but the pipeline must still have stopped there rather than
+	// incorrectly proceeding to the embeddings stage on top of it.
 	if embClient.calls != 0 {
 		t.Errorf("embeddings client calls = %d, want 0 (the embeddings stage must not run once the stage is correctly seen as failed)", embClient.calls)
 	}

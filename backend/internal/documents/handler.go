@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,6 +40,16 @@ const (
 	// uploadFormField is the multipart form field name the uploaded file is
 	// expected under.
 	uploadFormField = "file"
+
+	// backgroundPipelineTimeout bounds the background goroutine that runs
+	// runExtractionStage + runEmbeddingsStage after Upload/Retry has already
+	// responded to the client (see Handler.runAsync). It is intentionally
+	// generous — Gemini's documented slow-generation behavior can make either
+	// stage alone take well over a minute — since the entire point of moving
+	// this work off the request path is to stop treating a slow-but-genuine
+	// Gemini response as a failure. 5 minutes comfortably covers both stages
+	// combined even under sustained slow-generation conditions.
+	backgroundPipelineTimeout = 5 * time.Minute
 )
 
 // Handler serves the documents HTTP endpoints.
@@ -47,6 +58,16 @@ type Handler struct {
 	extractionClient extraction.Client
 	embeddingsClient embeddings.Client
 	chunkStore       embeddings.ChunkStore
+
+	// runAsync executes fn in the background. Upload/Retry use it to run the
+	// extraction+embeddings pipeline after the HTTP response has already been
+	// written, so the caller never waits on Gemini's 50-150+ second latency.
+	// Defaults (see NewHandler) to `go fn()` in production. Tests can
+	// override this to run fn synchronously — so pipeline-outcome assertions
+	// don't need to sleep or poll — or to run `go fn()` while also signaling
+	// completion over a channel, for the one test that needs to prove the
+	// async behavior itself is real (see handler_test.go).
+	runAsync func(fn func())
 }
 
 // NewHandler builds a documents Handler backed by the given pool and the
@@ -64,19 +85,26 @@ func NewHandler(pool *pgxpool.Pool, extractionClient extraction.Client, embeddin
 		extractionClient: extractionClient,
 		embeddingsClient: embeddingsClient,
 		chunkStore:       embeddings.NewStore(pool),
+		runAsync:         func(fn func()) { go fn() },
 	}
 }
 
 // Upload handles POST /documents: a multipart file upload that is
-// size-capped, type-validated, and text-extracted synchronously, followed by
-// the handler-owned pipeline's next stage — LLM structured field extraction
-// (U3, see runExtractionStage) — before the response is returned.
+// size-capped, type-validated, and text-extracted synchronously — all fast,
+// local operations. The response (201, the just-created *Document*) is
+// returned as soon as the document row exists; the handler-owned pipeline's
+// remaining stages — LLM structured field extraction (U3) and chunking +
+// embedding (U4) — run afterward in the background (see
+// runPipelineInBackground) and are not waited on. A client that needs the
+// final status must poll GET /documents/{id} or /documents/{id}/fields.
 //
 // The document row is always created on any code path past the initial
 // request-shape validation (missing file field, oversized body, disallowed
-// file type) — status=processing with raw_text on successful extraction, or
-// status=failed with error_message on extraction failure — so a failure is
-// always visible as a row, never a missing or silently dropped one.
+// file type) — status=processing with raw_text on successful text
+// extraction, or status=failed with error_message on text extraction failure
+// — so a failure is always visible as a row, never a missing or silently
+// dropped one. A row created as status=processing is exactly the one handed
+// to the background pipeline.
 func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadBytes)
 
@@ -135,22 +163,65 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pipeline stage: LLM structured field extraction (U3). On success this
-	// leaves the document in status=processing (not ready — see
-	// runExtractionStage); on failure it moves the document to
-	// status=failed and the pipeline stops here.
-	doc = h.runExtractionStage(ctx, doc)
-
-	// Pipeline stage: chunking + embedding (U4), the handler's final
-	// pipeline step. Only runs if extraction above succeeded — a failed
-	// document has nothing further to do, and re-running this stage against
-	// it would be pointless (it has no fresh raw_text to act on that isn't
-	// already reflected in the failure).
-	if doc.Status != StatusFailed {
-		doc = h.runEmbeddingsStage(ctx, doc)
-	}
-
+	// Respond immediately with the just-created document (status=processing,
+	// no fields yet) — the client must never block on Gemini's 50-150+ second
+	// combined latency for the two pipeline stages below. Those stages run in
+	// the background afterward (runPipelineInBackground), updating the
+	// document's status/fields/error once they finish.
 	writeJSON(w, http.StatusCreated, doc)
+
+	h.runPipelineInBackground(doc)
+}
+
+// runPipelineInBackground runs the extraction+embeddings pipeline stages
+// (runExtractionStage, then runEmbeddingsStage unless extraction failed) for
+// doc via h.runAsync — see Handler.runAsync's doc comment — so Upload/Retry
+// can respond to the client immediately after creating/claiming doc rather
+// than blocking on Gemini's 50-150+ second latency for both stages combined.
+//
+// It deliberately does not use the HTTP request's context.Context: that
+// context is canceled as soon as the handler returns and the response is
+// written, which would abort an in-flight Gemini call mid-request. Instead it
+// derives a fresh context.Background(), wrapped in a generous overall timeout
+// (backgroundPipelineTimeout) covering both stages combined — the whole point
+// of running this in the background is to stop treating a slow-but-genuine
+// Gemini response as a failure.
+//
+// A panic anywhere in the pipeline is recovered so a single document's
+// background failure can never crash the process: it is logged, and the
+// document is marked status=failed with a message noting the recovered
+// panic.
+func (h *Handler) runPipelineInBackground(doc *Document) {
+	h.runAsync(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("documents: recovered panic in background pipeline for document %d: %v", doc.ID, r)
+				recoverCtx, cancel := context.WithTimeout(context.Background(), backgroundPipelineTimeout)
+				defer cancel()
+				if _, err := h.store.MarkFailed(recoverCtx, doc.ID, fmt.Sprintf("documents: background pipeline panicked: %v", r)); err != nil {
+					log.Printf("documents: marking document %d failed after recovered panic also failed to persist: %v", doc.ID, err)
+				}
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), backgroundPipelineTimeout)
+		defer cancel()
+
+		// Pipeline stage: LLM structured field extraction (U3). On success
+		// this leaves the document in status=processing (not ready — see
+		// runExtractionStage); on failure it moves the document to
+		// status=failed and the pipeline stops here.
+		updated := h.runExtractionStage(ctx, doc)
+
+		// Pipeline stage: chunking + embedding (U4), the handler's final
+		// pipeline step. Only runs if extraction above succeeded — a failed
+		// document has nothing further to do, and re-running this stage
+		// against it would be pointless (it has no fresh raw_text to act on
+		// that isn't already reflected in the failure).
+		if updated.Status != StatusFailed {
+			h.runEmbeddingsStage(ctx, updated)
+		}
+	})
 }
 
 // runExtractionStage invokes the LLM field-extraction client (U3) against
@@ -413,9 +484,12 @@ func (h *Handler) PatchFields(w http.ResponseWriter, r *http.Request) {
 // Retry handles POST /documents/{id}/retry: re-runs the handler-owned
 // pipeline — field extraction (U3), then chunking/embedding (U4) — against
 // the document's already-stored raw_text, without requiring the user to
-// re-upload the file. As with Upload, status=ready is only reached once both
-// stages succeed; the embeddings stage does not run if extraction fails on
-// this retry.
+// re-upload the file. As with Upload, the response (200, the just-claimed
+// *Document*, status=processing) is returned as soon as the document is
+// atomically claimed; the pipeline stages run afterward in the background
+// (runPipelineInBackground) and are not waited on. status=ready is only
+// reached once both stages succeed; the embeddings stage does not run if
+// extraction fails on this retry.
 //
 // Allowed only for documents currently in status=failed, claimed atomically
 // via DocumentStore.ClaimForRetry (a conditional UPDATE ... WHERE status =
@@ -474,13 +548,12 @@ func (h *Handler) Retry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	doc = h.runExtractionStage(ctx, doc)
-
-	if doc.Status != StatusFailed {
-		doc = h.runEmbeddingsStage(ctx, doc)
-	}
-
+	// Respond immediately with the claimed document (status=processing) — see
+	// Upload's identical rationale above. The pipeline stages run in the
+	// background afterward via runPipelineInBackground.
 	writeJSON(w, http.StatusOK, doc)
+
+	h.runPipelineInBackground(doc)
 }
 
 // parseDocumentID extracts and parses the {id} chi URL param shared by the
