@@ -1,7 +1,7 @@
 ---
 title: Document-to-Structured-Data System
 type: feat
-status: active
+status: completed
 date: 2026-08-03
 origin: docs/brainstorms/2026-08-03-document-to-structured-data-requirements.md
 deepened: 2026-08-03
