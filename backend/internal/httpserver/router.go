@@ -14,12 +14,13 @@ import (
 	"backend/internal/documents"
 	"backend/internal/embeddings"
 	"backend/internal/extraction"
+	"backend/internal/qa"
 )
 
 // NewRouter builds the chi router with standard middleware, the
-// health-check route, and the document endpoints (upload; the review/correct
+// health-check route, the document endpoints (upload; the review/correct
 // fields + retry endpoints added in U3; and the list/filter endpoint added
-// in U5). Route registration for qa endpoints happens in later units.
+// in U5), and the Q&A endpoint (U6).
 func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	r := chi.NewRouter()
 
@@ -34,6 +35,7 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 
 	extractionClient := extraction.NewOpenAIClient(cfg.OpenAIAPIKey)
 	embeddingsClient := embeddings.NewOpenAIClient(cfg.OpenAIAPIKey)
+	chunkStore := embeddings.NewStore(pool)
 	documentsHandler := documents.NewHandler(pool, extractionClient, embeddingsClient)
 
 	r.Post("/documents", documentsHandler.Upload)
@@ -43,6 +45,11 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 		r.Patch("/fields", documentsHandler.PatchFields)
 		r.Post("/retry", documentsHandler.Retry)
 	})
+
+	qaLLMClient := qa.NewOpenAIClient(cfg.OpenAIAPIKey)
+	qaHandler := qa.NewHandler(embeddingsClient, chunkStore, qaLLMClient)
+
+	r.Post("/query", qaHandler.Query)
 
 	return r
 }
