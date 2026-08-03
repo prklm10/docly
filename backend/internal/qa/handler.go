@@ -8,7 +8,13 @@ import (
 	"strings"
 
 	"backend/internal/embeddings"
+	"backend/internal/httpserver/respond"
 )
+
+// maxQueryBodyBytes caps the POST /query request body, mirroring
+// documents.MaxUploadBytes's use of http.MaxBytesReader but sized for a
+// small JSON question string rather than a file upload.
+const maxQueryBodyBytes = 1 << 20 // 1MB
 
 // noRelevantDocumentsMessage is the explicit "no relevant documents found"
 // answer text (R12/AE2), returned identically for all three no-match paths:
@@ -63,6 +69,8 @@ type queryResponse struct {
 // (empty corpus, above-threshold, or ungrounded) returns the same explicit
 // "no relevant documents found" response rather than a fabricated answer.
 func (h *Handler) Query(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxQueryBodyBytes)
+
 	var body queryRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Errorf("qa: decoding request body: %w", err))
@@ -148,16 +156,12 @@ func noMatchResponse() queryResponse {
 	return queryResponse{Answer: noRelevantDocumentsMessage, Found: false}
 }
 
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-type errorResponse struct {
-	Error string `json:"error"`
-}
-
-func writeJSONError(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, errorResponse{Error: err.Error()})
-}
+// writeJSON and writeJSONError delegate to the shared httpserver/respond
+// package (see its doc comment for why qa imports a subpackage of
+// httpserver rather than httpserver itself) instead of defining their own
+// byte-for-byte identical copy, as this package and documents previously
+// did.
+var (
+	writeJSON      = respond.WriteJSON
+	writeJSONError = respond.WriteJSONError
+)

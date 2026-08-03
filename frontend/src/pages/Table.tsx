@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { listDocuments } from "../api/client";
@@ -31,8 +31,20 @@ export default function Table() {
   // schema to draw a dropdown from ahead of time.
   const [knownFieldNames, setKnownFieldNames] = useState<string[]>([]);
 
+  // load() is triggered imperatively from several places below (mount,
+  // filter submit, clear filter, sort click) rather than from a single
+  // effect keyed on filter/sort state, so a request-id ref -- rather than a
+  // single per-effect `cancelled` flag -- is what lets every call site share
+  // the same stale-response guard: each call captures the id it was issued,
+  // and only applies its result if it is still the most recently issued call
+  // by the time the response arrives. This mirrors Review.tsx's `cancelled`
+  // flag (see its data-loading useEffect), adapted for load() having
+  // multiple callers instead of one.
+  const loadIdRef = useRef(0);
+
   const load = useCallback(
     async (filter: { field: string; value: string } | null, sortParam: string) => {
+      const loadId = ++loadIdRef.current;
       setLoadState("loading");
       setLoadError(null);
       try {
@@ -41,6 +53,7 @@ export default function Table() {
           value: filter?.value || undefined,
           sort: sortParam || undefined,
         });
+        if (loadIdRef.current !== loadId) return;
         setDocuments(result.documents);
         setLoadState("loaded");
         setKnownFieldNames((prev) => {
@@ -51,6 +64,7 @@ export default function Table() {
           return Array.from(names).sort();
         });
       } catch (err) {
+        if (loadIdRef.current !== loadId) return;
         setLoadState("load-error");
         setLoadError(err instanceof Error ? err.message : "Failed to load documents");
       }

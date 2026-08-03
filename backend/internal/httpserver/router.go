@@ -4,6 +4,7 @@ package httpserver
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -15,6 +16,7 @@ import (
 	"backend/internal/documents"
 	"backend/internal/embeddings"
 	"backend/internal/extraction"
+	"backend/internal/httpserver/respond"
 	"backend/internal/qa"
 )
 
@@ -59,6 +61,16 @@ func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	qaHandler := qa.NewHandler(embeddingsClient, chunkStore, qaLLMClient)
 
 	r.Post("/query", qaHandler.Query)
+
+	// Unmatched routes and disallowed methods should get the same
+	// {"error": "..."} JSON shape as every other API response, not chi's
+	// default plain-text/empty body.
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		respond.WriteJSONError(w, http.StatusNotFound, fmt.Errorf("not found"))
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		respond.WriteJSONError(w, http.StatusMethodNotAllowed, fmt.Errorf("method not allowed"))
+	})
 
 	return r
 }

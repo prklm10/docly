@@ -41,17 +41,19 @@ var _ embeddings.Client = (*fakeEmbedder)(nil)
 // sandbox). Only SimilarChunks is exercised by the qa package; SaveChunks is
 // a no-op stub to satisfy the interface.
 type fakeChunkStore struct {
-	calls  int
-	chunks []embeddings.SimilarChunk
-	err    error
+	calls     int
+	lastLimit int
+	chunks    []embeddings.SimilarChunk
+	err       error
 }
 
 func (f *fakeChunkStore) SaveChunks(_ context.Context, _ int64, _ []embeddings.Chunk) error {
 	return nil
 }
 
-func (f *fakeChunkStore) SimilarChunks(_ context.Context, _ []float32, _ int) ([]embeddings.SimilarChunk, error) {
+func (f *fakeChunkStore) SimilarChunks(_ context.Context, _ []float32, limit int) ([]embeddings.SimilarChunk, error) {
 	f.calls++
+	f.lastLimit = limit
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -143,6 +145,9 @@ func TestRetrieve_DefaultsTopK(t *testing.T) {
 	}
 	if store.calls != 1 {
 		t.Errorf("store.calls = %d, want 1", store.calls)
+	}
+	if store.lastLimit != DefaultTopK {
+		t.Errorf("store.lastLimit = %d, want %d (DefaultTopK) to have been passed through when topK<=0", store.lastLimit, DefaultTopK)
 	}
 }
 

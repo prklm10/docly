@@ -15,6 +15,7 @@ import (
 
 	"backend/internal/embeddings"
 	"backend/internal/extraction"
+	"backend/internal/httpserver/respond"
 )
 
 const (
@@ -23,6 +24,11 @@ const (
 	// plan: MaxBytesReader, not maxMemory alone, since maxMemory does not
 	// bound disk buffering). Picked from the plan's 20-25MB range.
 	MaxUploadBytes = 22 * 1024 * 1024 // 22MB
+
+	// maxPatchFieldsBytes caps the PATCH /documents/{id}/fields request
+	// body, mirroring MaxUploadBytes's use of http.MaxBytesReader above but
+	// sized for a small JSON fields map rather than a file upload.
+	maxPatchFieldsBytes = 1 << 20 // 1MB
 
 	// maxMultipartMemory bounds how much of the parsed multipart form
 	// ParseMultipartForm keeps in memory (vs spilling to a temp file) while
@@ -338,6 +344,8 @@ func (h *Handler) PatchFields(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxPatchFieldsBytes)
+
 	var body patchFieldsRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Errorf("documents: decoding request body: %w", err))
@@ -421,16 +429,14 @@ func writeDocumentLookupError(w http.ResponseWriter, err error) {
 	writeJSONError(w, http.StatusInternalServerError, err)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
+// writeJSON, writeJSONError, and errorResponse delegate to the shared
+// httpserver/respond package (see its doc comment for why documents imports
+// a subpackage of httpserver rather than httpserver itself) instead of each
+// defining their own byte-for-byte identical copy, as this package and qa
+// previously did.
+var (
+	writeJSON      = respond.WriteJSON
+	writeJSONError = respond.WriteJSONError
+)
 
-type errorResponse struct {
-	Error string `json:"error"`
-}
-
-func writeJSONError(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, errorResponse{Error: err.Error()})
-}
+type errorResponse = respond.ErrorResponse
