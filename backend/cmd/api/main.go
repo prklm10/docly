@@ -37,7 +37,7 @@ func run() error {
 	}
 	defer pool.Close()
 
-	router := httpserver.NewRouter()
+	router := httpserver.NewRouter(pool)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

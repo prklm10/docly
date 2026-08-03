@@ -8,13 +8,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"backend/internal/documents"
 )
 
-// NewRouter builds the chi router with standard middleware and the
-// health-check route. Route registration for documents/extraction/qa
-// endpoints happens in later units; this is intentionally just the
-// skeleton plus /healthz.
-func NewRouter() *chi.Mux {
+// NewRouter builds the chi router with standard middleware, the
+// health-check route, and the document upload endpoint. Route registration
+// for extraction/qa endpoints happens in later units.
+func NewRouter(pool *pgxpool.Pool) *chi.Mux {
 	r := chi.NewRouter()
 
 	r.Use(middleware.Logger)
@@ -25,6 +27,9 @@ func NewRouter() *chi.Mux {
 	// origin — the plan requires an explicit allowed origin, never "*".
 
 	r.Get("/healthz", healthCheckHandler)
+
+	documentsHandler := documents.NewHandler(pool)
+	r.Post("/documents", documentsHandler.Upload)
 
 	return r
 }
