@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     id          BIGSERIAL PRIMARY KEY,
     document_id BIGINT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     content     TEXT NOT NULL,
-    embedding   vector(1536) NOT NULL,
+    embedding   vector(3072) NOT NULL,
     chunk_index INT NOT NULL
 );
 

@@ -9,13 +9,13 @@ import (
 	"testing"
 )
 
-// newTestClient builds an OpenAIClient pointed at a local httptest.Server
-// standing in for the real OpenAI API, so these tests exercise the actual
+// newTestClient builds a GeminiClient pointed at a local httptest.Server
+// standing in for the real Gemini API, so these tests exercise the actual
 // request-construction/batching/response-parsing logic in client.go without
-// any real network calls (no live OpenAI API key is available in this
+// any real network calls (no live Gemini API key is available in this
 // sandbox).
-func newTestClient(baseURL string) *OpenAIClient {
-	return &OpenAIClient{
+func newTestClient(baseURL string) *GeminiClient {
+	return &GeminiClient{
 		apiKey:     "test-api-key",
 		model:      DefaultModel,
 		baseURL:    baseURL,
@@ -23,18 +23,20 @@ func newTestClient(baseURL string) *OpenAIClient {
 	}
 }
 
-// fakeEmbeddingsResponse builds a minimal, valid OpenAI embeddings API
-// response body for the given inputs, each embedding a distinct
-// deterministic vector so tests can verify per-input correspondence.
-func fakeEmbeddingsResponse(inputs []string) embeddingsResponse {
-	resp := embeddingsResponse{}
-	for i := range inputs {
+// fakeBatchEmbedResponse builds a minimal, valid Gemini batchEmbedContents
+// API response body for the given request, each embedding a distinct
+// deterministic vector so tests can verify per-input correspondence
+// (embeddings[] returned in the same order as requests[], per
+// https://ai.google.dev/api/embeddings — there is no per-item id/correlation
+// field to key off of instead).
+func fakeBatchEmbedResponse(req batchEmbedContentsRequest) batchEmbedContentsResponse {
+	resp := batchEmbedContentsResponse{}
+	for i := range req.Requests {
 		vec := make([]float32, Dimensions)
 		vec[0] = float32(i + 1)
-		resp.Data = append(resp.Data, struct {
-			Embedding []float32 `json:"embedding"`
-			Index     int       `json:"index"`
-		}{Embedding: vec, Index: i})
+		resp.Embeddings = append(resp.Embeddings, struct {
+			Values []float32 `json:"values"`
+		}{Values: vec})
 	}
 	return resp
 }
@@ -46,11 +48,11 @@ func TestEmbed_HappyPath(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callCount++
-		var req embeddingsRequest
+		var req batchEmbedContentsRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("decoding request body: %v", err)
 		}
-		resp := fakeEmbeddingsResponse(req.Input)
+		resp := fakeBatchEmbedResponse(req)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(resp)
@@ -80,19 +82,22 @@ func TestEmbed_HappyPath(t *testing.T) {
 	}
 }
 
-// TestEmbed_RequestConstruction verifies the request sent to OpenAI carries
-// the configured model, the API key as a bearer token, and all inputs in a
-// single request body.
+// TestEmbed_RequestConstruction verifies the request sent to Gemini carries
+// the configured model (both in the URL path and, fully-qualified, inside
+// each sub-request), the API key via the x-goog-api-key header, and all
+// inputs in a single request body.
 func TestEmbed_RequestConstruction(t *testing.T) {
-	var captured embeddingsRequest
-	var authHeader string
+	var captured batchEmbedContentsRequest
+	var apiKeyHeader string
+	var requestPath string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader = r.Header.Get("Authorization")
+		apiKeyHeader = r.Header.Get("x-goog-api-key")
+		requestPath = r.URL.Path
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decoding request body: %v", err)
 		}
-		resp := fakeEmbeddingsResponse(captured.Input)
+		resp := fakeBatchEmbedResponse(captured)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(resp)
@@ -100,20 +105,28 @@ func TestEmbed_RequestConstruction(t *testing.T) {
 	defer server.Close()
 
 	client := newTestClient(server.URL)
-	client.apiKey = "sk-test-123"
+	client.apiKey = "test-key-123"
 
 	if _, err := client.Embed(context.Background(), []string{"only input"}); err != nil {
 		t.Fatalf("Embed() unexpected error: %v", err)
 	}
 
-	if authHeader != "Bearer sk-test-123" {
-		t.Errorf("Authorization header = %q, want %q", authHeader, "Bearer sk-test-123")
+	if apiKeyHeader != "test-key-123" {
+		t.Errorf("x-goog-api-key header = %q, want %q", apiKeyHeader, "test-key-123")
 	}
-	if captured.Model != DefaultModel {
-		t.Errorf("Model = %q, want %q", captured.Model, DefaultModel)
+	wantPath := "/models/" + DefaultModel + ":batchEmbedContents"
+	if requestPath != wantPath {
+		t.Errorf("request path = %q, want %q", requestPath, wantPath)
 	}
-	if len(captured.Input) != 1 || captured.Input[0] != "only input" {
-		t.Errorf("Input = %v, want [%q]", captured.Input, "only input")
+	if len(captured.Requests) != 1 {
+		t.Fatalf("Requests = %v, want exactly 1 entry", captured.Requests)
+	}
+	wantModel := "models/" + DefaultModel
+	if captured.Requests[0].Model != wantModel {
+		t.Errorf("Requests[0].Model = %q, want %q (fully-qualified form)", captured.Requests[0].Model, wantModel)
+	}
+	if len(captured.Requests[0].Content.Parts) != 1 || captured.Requests[0].Content.Parts[0].Text != "only input" {
+		t.Errorf("Requests[0].Content.Parts = %v, want a single part with text %q", captured.Requests[0].Content.Parts, "only input")
 	}
 }
 
@@ -127,15 +140,15 @@ func TestEmbed_LargeBatch_SplitsIntoMultipleRequests(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callCount++
-		var req embeddingsRequest
+		var req batchEmbedContentsRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("decoding request body: %v", err)
 		}
-		batchSizes = append(batchSizes, len(req.Input))
-		if len(req.Input) > maxBatchSize {
-			t.Errorf("request batch size = %d, want <= %d (maxBatchSize)", len(req.Input), maxBatchSize)
+		batchSizes = append(batchSizes, len(req.Requests))
+		if len(req.Requests) > maxBatchSize {
+			t.Errorf("request batch size = %d, want <= %d (maxBatchSize)", len(req.Requests), maxBatchSize)
 		}
-		resp := fakeEmbeddingsResponse(req.Input)
+		resp := fakeBatchEmbedResponse(req)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(resp)
@@ -162,14 +175,14 @@ func TestEmbed_LargeBatch_SplitsIntoMultipleRequests(t *testing.T) {
 	}
 }
 
-// TestEmbed_APIError covers the error path: a non-2xx response from OpenAI
+// TestEmbed_APIError covers the error path: a non-2xx response from Gemini
 // must surface as a clear wrapped error including the API's error message,
 // not a panic or a silently empty result.
 func TestEmbed_APIError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`))
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
 	}))
 	defer server.Close()
 
@@ -183,12 +196,20 @@ func TestEmbed_APIError(t *testing.T) {
 	}
 }
 
-// TestEmbed_MismatchedResultCount covers a defensive error path: an OpenAI
+// TestEmbed_MismatchedResultCount covers a defensive error path: a Gemini
 // response returning a different number of embeddings than inputs sent must
-// not panic or silently misalign results.
+// not panic or silently misalign results. This matters more here than it did
+// for the prior OpenAI-based client: Gemini's batchEmbedContents response
+// carries no per-item id/correlation field, so there is no way to even
+// detect *which* input a mismatched result set belongs to — a count check is
+// the only defense available.
 func TestEmbed_MismatchedResultCount(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := fakeEmbeddingsResponse([]string{"only one"})
+		resp := batchEmbedContentsResponse{}
+		vec := make([]float32, Dimensions)
+		resp.Embeddings = append(resp.Embeddings, struct {
+			Values []float32 `json:"values"`
+		}{Values: vec})
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(resp)
