@@ -1,4 +1,4 @@
-import { Link, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet } from "react-router-dom";
 
 /**
  * Shared page shell: a small nav bar plus the routed page content.
@@ -6,12 +6,25 @@ import { Link, Outlet } from "react-router-dom";
 export default function Layout() {
   return (
     <div className="app-shell">
-      <nav className="app-nav">
-        <Link to="/">Upload</Link>
-        <Link to="/documents">Documents</Link>
-        <Link to="/ask">Ask</Link>
-      </nav>
-      <Outlet />
+      <header className="app-header">
+        <Link to="/" className="app-brand">
+          Document Workbench
+        </Link>
+        <nav className="app-nav">
+          <NavLink to="/" end className={({ isActive }) => (isActive ? "active" : "")}>
+            Upload
+          </NavLink>
+          <NavLink to="/documents" className={({ isActive }) => (isActive ? "active" : "")}>
+            Documents
+          </NavLink>
+          <NavLink to="/ask" className={({ isActive }) => (isActive ? "active" : "")}>
+            Ask
+          </NavLink>
+        </nav>
+      </header>
+      <main>
+        <Outlet />
+      </main>
     </div>
   );
 }
