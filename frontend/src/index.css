@@ -92,3 +92,55 @@ button:disabled {
   cursor: not-allowed;
   opacity: 0.6;
 }
+
+.filter-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.filter-form input,
+.filter-form select {
+  padding: 0.4rem 0.5rem;
+  font-size: 0.95rem;
+}
+
+.documents-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.documents-table th,
+.documents-table td {
+  text-align: left;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid #8884;
+  vertical-align: top;
+}
+
+.sort-header {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.answer-box {
+  background: #d4edda;
+  color: #155724;
+  padding: 0.75rem 1rem;
+  border-radius: 0.35rem;
+  margin: 0.75rem 0;
+}
+
+.no-answer-box {
+  background: #fff3cd;
+  color: #7a5b00;
+  padding: 0.75rem 1rem;
+  border-radius: 0.35rem;
+  margin: 0.75rem 0;
+}
