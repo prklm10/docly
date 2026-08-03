@@ -10,13 +10,16 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"backend/internal/config"
 	"backend/internal/documents"
+	"backend/internal/extraction"
 )
 
 // NewRouter builds the chi router with standard middleware, the
-// health-check route, and the document upload endpoint. Route registration
-// for extraction/qa endpoints happens in later units.
-func NewRouter(pool *pgxpool.Pool) *chi.Mux {
+// health-check route, and the document endpoints (upload, and the
+// review/correct fields + retry endpoints added in U3). Route registration
+// for qa endpoints happens in later units.
+func NewRouter(pool *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 	r := chi.NewRouter()
 
 	r.Use(middleware.Logger)
@@ -28,8 +31,15 @@ func NewRouter(pool *pgxpool.Pool) *chi.Mux {
 
 	r.Get("/healthz", healthCheckHandler)
 
-	documentsHandler := documents.NewHandler(pool)
+	extractionClient := extraction.NewOpenAIClient(cfg.OpenAIAPIKey)
+	documentsHandler := documents.NewHandler(pool, extractionClient)
+
 	r.Post("/documents", documentsHandler.Upload)
+	r.Route("/documents/{id}", func(r chi.Router) {
+		r.Get("/fields", documentsHandler.GetFields)
+		r.Patch("/fields", documentsHandler.PatchFields)
+		r.Post("/retry", documentsHandler.Retry)
+	})
 
 	return r
 }

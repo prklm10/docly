@@ -20,9 +20,9 @@ type Config struct {
 	// if PORT is not set.
 	Port string
 
-	// OpenAIAPIKey is the API key used for LLM structured extraction,
-	// embeddings, and Q&A synthesis in later units. Loaded and validated
-	// for presence here; not used until U3/U4/U6.
+	// OpenAIAPIKey is the API key used for LLM structured extraction (U3,
+	// wired into httpserver.NewRouter's extraction.OpenAIClient), and for
+	// embeddings and Q&A synthesis in later units (U4/U6).
 	OpenAIAPIKey string
 
 	// CORSOrigin is the single allowed frontend origin for CORS in later
