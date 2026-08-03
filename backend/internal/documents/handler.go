@@ -372,6 +372,11 @@ type patchFieldsRequest struct {
 // document's JSONB fields column with user-corrected values. This does not
 // change the document's status — it is the value read everywhere downstream
 // (table, filters, Q&A context) once set, per origin R6.
+//
+// The response is the same fieldsResponse shape GetFields returns (not the
+// raw *Document) — the frontend's updateDocumentFields/Review.tsx read
+// data.document_id from it (there is no top-level "id" in this shape), so
+// returning the raw Document here previously left that field undefined.
 func (h *Handler) PatchFields(w http.ResponseWriter, r *http.Request) {
 	id, err := parseDocumentID(r)
 	if err != nil {
@@ -396,7 +401,12 @@ func (h *Handler) PatchFields(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, doc)
+	writeJSON(w, http.StatusOK, fieldsResponse{
+		DocumentID:   doc.ID,
+		Status:       doc.Status,
+		ErrorMessage: doc.ErrorMessage,
+		Fields:       doc.Fields,
+	})
 }
 
 // Retry handles POST /documents/{id}/retry: re-runs the handler-owned

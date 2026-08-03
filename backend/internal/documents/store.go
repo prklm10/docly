@@ -126,6 +126,12 @@ type DocumentStore interface {
 	// excluded: its error_message stays visible in the result, so a failure
 	// is always visible as a row, never silently dropped from the list. See
 	// ParseListParams (list.go) for the full query-param scheme this serves.
+	//
+	// The returned Documents' RawText is always nil: the list view has no
+	// use for every row's full extracted text, so it is intentionally not
+	// fetched for this endpoint (unlike GetByID and the other
+	// single-document paths, which the retry pipeline depends on reading
+	// raw_text back from).
 	ListDocuments(ctx context.Context, params ListParams) ([]*Document, error)
 }
 
@@ -328,13 +334,22 @@ func (s *Store) SetFields(ctx context.Context, id int64, fields map[string]strin
 //
 // No WHERE clause ever filters on status, so a status=failed document is
 // always included, its error_message intact.
+//
+// Deliberately omits raw_text from the SELECT list (unlike GetByID/insert/
+// the other single-document queries above, which all need it back for the
+// retry pipeline): the frontend's list view (Table.tsx) never reads
+// raw_text, and every row's full extracted text is otherwise shipped over
+// the wire on every list load for no reason. The returned Document.RawText
+// is simply left nil here (never scanned) — its `json:"raw_text,omitempty"`
+// tag already omits it from the response in that case, so no separate
+// response type is needed for this list-only shape.
 func (s *Store) ListDocuments(ctx context.Context, params ListParams) ([]*Document, error) {
 	var (
 		args []interface{}
 		q    strings.Builder
 	)
 
-	q.WriteString(`SELECT id, filename, status, error_message, raw_text, fields, created_at FROM documents`)
+	q.WriteString(`SELECT id, filename, status, error_message, fields, created_at FROM documents`)
 
 	if params.FilterField != "" {
 		args = append(args, params.FilterField, params.FilterValue)
@@ -364,7 +379,7 @@ func (s *Store) ListDocuments(ctx context.Context, params ListParams) ([]*Docume
 	for rows.Next() {
 		doc := &Document{}
 		if err := rows.Scan(
-			&doc.ID, &doc.Filename, &doc.Status, &doc.ErrorMessage, &doc.RawText, &doc.Fields, &doc.CreatedAt,
+			&doc.ID, &doc.Filename, &doc.Status, &doc.ErrorMessage, &doc.Fields, &doc.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("documents: scanning document row: %w", err)
 		}

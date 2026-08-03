@@ -214,6 +214,40 @@ func TestList_DefaultSort_NewestFirst(t *testing.T) {
 	}
 }
 
+// TestList_OmitsRawText covers Finding 2 (P2): GET /documents must not ship
+// each document's full extracted raw_text — the frontend's Table.tsx never
+// reads it, so shipping it on every list load is unnecessary payload. The
+// single-document paths (Upload/Retry/GetByID) are unaffected; this asserts
+// only the list response.
+func TestList_OmitsRawText(t *testing.T) {
+	store := &fakeStore{}
+	rawText := "the full extracted document text, potentially very large"
+	store.docs = append(store.docs,
+		&Document{ID: 1, Filename: "a.pdf", Status: StatusReady, RawText: &rawText, Fields: map[string]string{}},
+	)
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	req := httptest.NewRequest(http.MethodGet, "/documents", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	if body := rec.Body.String(); strings.Contains(body, "raw_text") {
+		t.Errorf("body = %s, want no \"raw_text\" key in the list response", body)
+	}
+
+	docs := decodeDocumentList(t, rec)
+	if len(docs) != 1 {
+		t.Fatalf("got %d documents, want 1", len(docs))
+	}
+	if docs[0].RawText != nil {
+		t.Errorf("RawText = %v, want nil in the list response", docs[0].RawText)
+	}
+}
+
 // TestList_FieldWithoutValue_Rejected covers the client-error path: ?field
 // given without ?value (or vice versa) is a malformed request, not silently
 // ignored.

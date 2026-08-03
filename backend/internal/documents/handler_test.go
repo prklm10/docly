@@ -193,6 +193,10 @@ func (f *fakeStore) SetFields(_ context.Context, id int64, fields map[string]str
 // final tiebreaker — matching the real Store's `ORDER BY <col> <dir>, id ASC`
 // exactly so the two implementations agree on ordering. Never filters on
 // status, so a status=failed document is always included.
+//
+// Also mirrors the real Store's list-only omission of raw_text (Finding 2,
+// P2): the returned copies' RawText is always cleared, matching
+// Store.ListDocuments not selecting that column at all.
 func (f *fakeStore) ListDocuments(_ context.Context, params ListParams) ([]*Document, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -204,6 +208,7 @@ func (f *fakeStore) ListDocuments(_ context.Context, params ListParams) ([]*Docu
 			continue
 		}
 		cp := *d
+		cp.RawText = nil
 		result = append(result, &cp)
 	}
 
@@ -1009,6 +1014,24 @@ func TestPatchFields_CorrectionReflectedInSubsequentGet(t *testing.T) {
 
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("PATCH status = %d, want %d (body: %s)", patchRec.Code, http.StatusOK, patchRec.Body.String())
+	}
+
+	// PatchFields must return the same fieldsResponse shape GetFields does
+	// (document_id, not a raw Document's top-level id) — the frontend's
+	// updateDocumentFields/Review.tsx read data.document_id from this
+	// response to drive the subsequent retry-by-ID flow. Decoding the raw
+	// Document shape here would leave document_id absent (zero-valued) even
+	// though "id" decodes fine, which is exactly the gap that let this ship
+	// broken (see Finding 1).
+	var patchResp fieldsResponse
+	if err := json.NewDecoder(patchRec.Body).Decode(&patchResp); err != nil {
+		t.Fatalf("decoding PATCH response: %v (body: %s)", err, patchRec.Body.String())
+	}
+	if patchResp.DocumentID != 1 {
+		t.Errorf("PATCH response document_id = %d, want 1 (body: %s)", patchResp.DocumentID, patchRec.Body.String())
+	}
+	if patchResp.Fields["invoice_number"] != "INV-CORRECTED" {
+		t.Errorf("PATCH response Fields = %v, want invoice_number=INV-CORRECTED", patchResp.Fields)
 	}
 
 	getReq := requestWithIDParam(t, http.MethodGet, "/documents/1/fields", "1", nil)
