@@ -1,0 +1,36 @@
+INVOICE
+
+Acme Corporation
+1400 Industrial Parkway
+Springfield, IL 62701
+
+Invoice Number: INV-2026-00417
+Invoice Date: January 15, 2026
+Due Date: February 14, 2026
+
+Bill To:
+Northwind Trading Co.
+88 Commerce Street
+Chicago, IL 60601
+
+Description                                Quantity    Unit Price    Amount
+------------------------------------------------------------------------
+Industrial Conveyor Belt (Model CX-200)         2       $1,250.00    $2,500.00
+Replacement Motor Assembly                       1        $875.00      $875.00
+On-site Installation Labor (hours)              8         $95.00      $760.00
+Extended Warranty (2-year)                       1        $300.00      $300.00
+------------------------------------------------------------------------
+
+Subtotal:                                                            $4,435.00
+Sales Tax (7.25%):                                                    $321.54
+------------------------------------------------------------------------
+Total Amount Due:                                                    $4,756.54
+
+Payment Terms: Net 30
+Payment Method: Bank Transfer
+Account Reference: ACME-NW-2026-0417
+
+Notes: Please reference the invoice number in all correspondence.
+Late payments are subject to a 1.5% monthly finance charge.
+
+Contact: billing@acmecorp.example | (555) 019-2831

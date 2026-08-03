@@ -1,0 +1,41 @@
+Jane Doe
+Backend Software Engineer
+jane.doe@example.com | (555) 442-7710 | San Francisco, CA
+linkedin.com/in/janedoe-example | github.com/janedoe-example
+
+SUMMARY
+Backend engineer with 6 years of experience building distributed systems in Go
+and Python. Focused on API design, data pipelines, and developer tooling.
+
+EXPERIENCE
+
+Senior Software Engineer, Northwind Systems — San Francisco, CA
+March 2022 – Present
+- Led migration of the billing service from a monolith to a Go microservice,
+  cutting P99 latency from 800ms to 120ms.
+- Designed an internal event-sourcing pipeline processing 40M events/day using
+  Kafka and PostgreSQL.
+- Mentored 3 junior engineers and ran the team's on-call rotation for 18 months.
+
+Software Engineer, Bluepeak Data — Austin, TX
+July 2019 – February 2022
+- Built a Python ETL pipeline ingesting data from 12 external vendor APIs into
+  a Snowflake warehouse, reducing manual reporting effort by 20 hours/week.
+- Implemented rate-limiting and circuit-breaker middleware for a public-facing
+  REST API handling 2M requests/day.
+- Owned the on-call runbook and reduced mean-time-to-resolution from 45 to 12
+  minutes over one year.
+
+Junior Developer, Camden Retail Group — Austin, TX
+June 2017 – June 2019
+- Maintained an inventory-management web app built with Django and PostgreSQL.
+- Wrote integration tests that raised backend test coverage from 34% to 81%.
+
+EDUCATION
+B.S. in Computer Science, University of Texas at Austin — 2017
+
+SKILLS
+Go, Python, PostgreSQL, Kafka, Docker, Kubernetes, AWS, gRPC, REST API design
+
+CERTIFICATIONS
+AWS Certified Solutions Architect – Associate (2023)
