@@ -144,58 +144,69 @@ export default function Documents() {
       </div>
 
       <form onSubmit={handleFilterSubmit} className="filter-form">
-        <label htmlFor="filter-field">Field</label>
-        <select
-          id="filter-field"
-          value={filterField}
-          onChange={(e) => setFilterField(e.target.value)}
-        >
-          <option value="">Select a field…</option>
-          {knownFieldNames.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-        </select>
-        <label htmlFor="filter-op">Operator</label>
-        <select
-          id="filter-op"
-          value={filterOp}
-          onChange={(e) => setFilterOp(e.target.value as NonNullable<ListDocumentsParams["op"]>)}
-        >
-          {FILTER_OP_OPTIONS.map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
-        <label htmlFor="filter-value">Value</label>
-        <input
-          id="filter-value"
-          value={filterValue}
-          onChange={(e) => setFilterValue(e.target.value)}
-          placeholder="Value to match"
-        />
-        <button type="submit" className="btn-primary" disabled={!filterField || !filterValue}>
-          <SearchIcon size={16} />
-          Filter
-        </button>
-        {isFiltered && (
-          <button type="button" onClick={handleClearFilter}>
-            Clear filter
-          </button>
-        )}
+        <div className="filter-form-group">
+          <label htmlFor="filter-field">Field</label>
+          <select
+            id="filter-field"
+            value={filterField}
+            onChange={(e) => setFilterField(e.target.value)}
+          >
+            <option value="">Select a field…</option>
+            {knownFieldNames.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </div>
 
-        <label htmlFor="sort-by" style={{ marginLeft: "auto" }}>
-          Sort by
-        </label>
-        <select id="sort-by" value={sort} onChange={handleSortChange}>
-          {SORT_OPTIONS.map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
+        <div className="filter-form-group">
+          <label htmlFor="filter-op">Operator</label>
+          <select
+            id="filter-op"
+            value={filterOp}
+            onChange={(e) => setFilterOp(e.target.value as NonNullable<ListDocumentsParams["op"]>)}
+          >
+            {FILTER_OP_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="filter-form-group">
+          <label htmlFor="filter-value">Value</label>
+          <input
+            id="filter-value"
+            value={filterValue}
+            onChange={(e) => setFilterValue(e.target.value)}
+            placeholder="Value to match"
+          />
+        </div>
+
+        <div className="filter-form-actions">
+          <button type="submit" className="btn-primary" disabled={!filterField || !filterValue}>
+            <SearchIcon size={16} />
+            Filter
+          </button>
+          {isFiltered && (
+            <button type="button" onClick={handleClearFilter}>
+              Clear filter
+            </button>
+          )}
+        </div>
+
+        <div className="filter-form-group filter-form-sort">
+          <label htmlFor="sort-by">Sort by</label>
+          <select id="sort-by" value={sort} onChange={handleSortChange}>
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
       </form>
 
       {loadState === "loading" && <p role="status">Loading documents…</p>}
@@ -226,23 +237,28 @@ export default function Documents() {
         <div className="doc-grid fade-in" key={loadVersion}>
           {documents.map((doc) => {
             const fieldCount = Object.keys(doc.fields).length;
+            // When a filter is active, the field value that matched IS the
+            // result the user searched for -- surface it as the card's
+            // primary content, the same way Ask.tsx leads with the answer
+            // rather than the excerpts it came from. Falls back to the
+            // plain filename-first layout when browsing unfiltered (no
+            // single "result" to highlight) or when the matched field is
+            // somehow absent from this row.
+            const matchedValue = activeFilter ? doc.fields[activeFilter.field] : undefined;
+            const showResult = isFiltered && matchedValue !== undefined;
             return (
               <Link to={`/documents/${doc.id}`} className="doc-card" key={doc.id}>
+                {showResult && (
+                  <div className="doc-card-result">
+                    <span className="doc-card-result-label">{activeFilter!.field}</span>
+                    <span className="doc-card-result-value">{matchedValue}</span>
+                  </div>
+                )}
                 <FileIcon size={24} className="doc-card-icon" />
                 <span className="doc-card-name">{doc.filename}</span>
                 <span className="doc-card-meta">{new Date(doc.created_at).toLocaleString()}</span>
                 {doc.status === "failed" && doc.error_message && (
-                  <span
-                    style={{
-                      color: "var(--color-danger-text)",
-                      fontSize: "0.8rem",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {doc.error_message}
-                  </span>
+                  <span className="doc-card-error">{doc.error_message}</span>
                 )}
                 <div className="doc-card-footer">
                   <span className={`status-badge status-${doc.status}`}>{doc.status}</span>

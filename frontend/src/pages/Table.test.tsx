@@ -125,6 +125,26 @@ describe("Table page", () => {
 
     await waitFor(() => expect(screen.queryByText("invoice-2.pdf")).not.toBeInTheDocument());
     expect(screen.getByText("invoice-1.pdf")).toBeInTheDocument();
+
+    // The matched field's value is the "result" of the search -- it should
+    // be surfaced on the card, not just the filename, mirroring how
+    // Ask.tsx leads with its answer rather than the raw excerpts. Scoped to
+    // the result highlight itself since "vendor" also appears as a <select>
+    // option in the filter form above.
+    const resultBox = document.querySelector(".doc-card-result")!;
+    expect(within(resultBox as HTMLElement).getByText("vendor")).toBeInTheDocument();
+    expect(within(resultBox as HTMLElement).getByText("Acme Corp Inc.")).toBeInTheDocument();
+  });
+
+  it("does not show a result highlight when browsing unfiltered", async () => {
+    mockedListDocuments.mockResolvedValue({
+      documents: [makeDocument({ id: 1, fields: { vendor: "Acme Corp" } })],
+    });
+
+    renderTable();
+    await screen.findByText("invoice.pdf");
+
+    expect(screen.queryByText("Acme Corp")).not.toBeInTheDocument();
   });
 
   it("shows the upload-prompt empty state with zero documents", async () => {

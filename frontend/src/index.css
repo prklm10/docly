@@ -592,8 +592,8 @@ select:focus-visible {
 .filter-form {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
+  align-items: flex-end;
+  gap: var(--space-4);
   margin-bottom: var(--space-6);
 }
 
@@ -601,6 +601,33 @@ select:focus-visible {
 .filter-form select {
   padding: 0.55rem 0.75rem;
   font-size: 0.9rem;
+}
+
+/* Each label sits directly above its own control so control baselines --
+   not label baselines -- line up across the row, and so wrapped rows (on
+   narrow viewports) break between whole label+control pairs instead of
+   between a label and its orphaned control. */
+.filter-form-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.filter-form-group label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+/* No label of its own -- align-items: flex-end on .filter-form already
+   lines its buttons up with the bottom of the labeled controls beside it. */
+.filter-form-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.filter-form-sort {
+  margin-left: auto;
 }
 
 /* ---------------------------------------------------------------------
@@ -629,6 +656,36 @@ select:focus-visible {
 .doc-card:hover {
   transform: translateY(-3px);
   box-shadow: var(--shadow-md);
+}
+
+/* The value that matched an active filter -- the "result" of the search,
+   shown the same way Ask.tsx leads with its answer rather than the
+   excerpts behind it. Sits above the filename so it's the first thing
+   read, not buried among the card's other metadata. */
+.doc-card-result {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  background: var(--color-accent-soft);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+}
+
+.doc-card-result-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-accent-hover);
+}
+
+.doc-card-result-value {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Applied briefly to a just-uploaded card so it's obvious which one is new,
