@@ -27,9 +27,19 @@ credentials on Supabase/Render/Vercel-or-Netlify that only you hold.
 4. Confirm the `documents` and `chunks` tables exist (Table Editor, or
    `\dt` in `psql`).
 5. Get the connection string: Project Settings -> Database -> Connection
-   string. Use the **pooled connection** (port 6543, `pgbouncer`/transaction
-   mode) rather than the direct connection — Render's free web service
-   should go through the pooler. Save this as `DATABASE_URL` for step 2.5.
+   string. Use the pooler's **Session mode** string (port 5432 on the
+   pooler host, e.g. `...pooler.supabase.com:5432`) — not the direct
+   connection (Supabase's direct host is IPv6-only, which Render's free
+   tier cannot reach) and not **Transaction mode** (port 6543): pgx caches
+   prepared statements per physical backend connection by default, but
+   transaction-mode pooling can hand a client a different backend between
+   transactions, so a statement prepared in one transaction may not exist
+   in the next — intermittent "prepared statement does not exist" errors
+   in practice. Session mode dedicates one backend per client connection
+   for its lifetime, which avoids this, and this app's connection volume
+   (a handful of pooled connections, per the plan's "small, dozens of
+   docs" scope) is well within what session mode is fine for. Save this as
+   `DATABASE_URL` for step 2.5.
 
 ---
 

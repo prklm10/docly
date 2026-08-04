@@ -21,9 +21,11 @@ services:
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
-      # Supabase Postgres connection string (pooled connection recommended,
-      # e.g. the "Connection pooling" string from the Supabase project's
-      # Database settings). Required by backend/internal/config.Load.
+      # Supabase Postgres connection string -- use the pooler's Session
+      # mode string (port 5432 on the pooler host), not Transaction mode
+      # (port 6543) or the direct connection. See docs/DEPLOYMENT.md step
+      # 1.5 for why (IPv6 reachability and pgx prepared-statement caching).
+      # Required by backend/internal/config.Load.
       - key: DATABASE_URL
         sync: false
 
