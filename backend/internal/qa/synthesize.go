@@ -11,14 +11,30 @@ import (
 	"backend/internal/gemini"
 )
 
-// DefaultSynthesisModel is the Gemini model used for both the grounding
-// check and answer synthesis. Same model as extraction.DefaultModel
-// (gemini-3.1-flash-lite) -- switched from gemini-3.6-flash after hitting
-// free-tier rate limits in practice; see extraction.DefaultModel's doc
-// comment for the full rationale. Still structured-output-capable for the
-// grounding check's constrained yes/no+reasoning shape. Override via
-// GEMINI_SYNTHESIS_MODEL if needed.
-const DefaultSynthesisModel = "gemini-3.1-flash-lite"
+// DefaultSynthesisModels is the priority-ordered list of Gemini models
+// tried for both the grounding check and answer synthesis. Same chain as
+// extraction.DefaultModels -- switched from a single gemini-3.6-flash model
+// after hitting free-tier rate limits in practice, then from a single
+// gemini-3.1-flash-lite model to this fallback chain after discovering that
+// one model alone still hit its daily quota. See
+// extraction.DefaultModels's doc comment for the full rationale and the
+// real Google AI Studio RPD dashboard this ordering is based on (each model
+// name is a separate quota bucket, so falling back to a different model
+// yields real additional daily capacity, not a retry of the same exhausted
+// quota).
+//
+// All models here are still structured-output-capable, needed for the
+// grounding check's constrained yes/no+reasoning shape. Override the whole
+// chain via GEMINI_SYNTHESIS_MODEL (a comma-separated list; see
+// config.Load) if needed.
+var DefaultSynthesisModels = []string{
+	"gemini-3.1-flash-lite",
+	"gemini-3.5-flash-lite",
+	"gemini-2.5-flash-lite",
+	"gemini-3-flash",
+	"gemini-3.5-flash",
+	"gemini-2.5-flash",
+}
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -114,24 +130,25 @@ var groundingJSONSchema = map[string]any{
 // GeminiClient calls Gemini's generateContent API for both the grounding
 // check and answer synthesis. It implements LLMClient.
 type GeminiClient struct {
-	model string
-	llm   *gemini.Client
+	llm gemini.Generator
 }
 
 var _ LLMClient = (*GeminiClient)(nil)
 
-// NewGeminiClient builds a GeminiClient targeting model against the real
-// Gemini API base URL. If httpClient is nil, a client with a timeout
-// generous enough for a synchronous Q&A request that may make up to two
-// sequential generateContent calls (grounding check, then synthesis) is
-// used.
-func NewGeminiClient(apiKey, model string, httpClient *http.Client) *GeminiClient {
+// NewGeminiClient builds a GeminiClient targeting models, in priority
+// order, against the real Gemini API base URL — a rate limit on one model
+// falls back to the next (see gemini.NewFallbackClient; each model name is
+// a separate quota bucket). A single-element models list behaves
+// identically to targeting one model directly. If httpClient is nil, a
+// client with a timeout generous enough for a synchronous Q&A request that
+// may make up to two sequential generateContent calls (grounding check,
+// then synthesis) is used.
+func NewGeminiClient(apiKey string, models []string, httpClient *http.Client) *GeminiClient {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 150 * time.Second}
 	}
 	return &GeminiClient{
-		model: model,
-		llm:   gemini.NewClient(apiKey, model, defaultBaseURL, httpClient),
+		llm: gemini.NewFallbackClient(apiKey, defaultBaseURL, models, httpClient),
 	}
 }
 

@@ -24,10 +24,10 @@ func newTestClient(baseURL string) *GeminiClient {
 }
 
 // geminiTestClient constructs a gemini.Client via the package's exported
-// NewClient, pointed at baseURL with DefaultModel, for use in tests that
-// need to swap the API key.
+// NewClient, pointed at baseURL with the first model in DefaultModels, for
+// use in tests that need to swap the API key.
 func geminiTestClient(apiKey, baseURL string) *gemini.Client {
-	return gemini.NewClient(apiKey, DefaultModel, baseURL, http.DefaultClient)
+	return gemini.NewClient(apiKey, DefaultModels[0], baseURL, http.DefaultClient)
 }
 
 // generateContentResponseWithText builds a minimal, valid generateContent
@@ -129,8 +129,8 @@ func TestExtractFields_RequestConstruction(t *testing.T) {
 	if apiKeyHeader != "sk-test-123" {
 		t.Errorf("x-goog-api-key header = %q, want %q", apiKeyHeader, "sk-test-123")
 	}
-	if !strings.Contains(requestPath, DefaultModel+":generateContent") {
-		t.Errorf("request path = %q, want it to contain %q", requestPath, DefaultModel+":generateContent")
+	if !strings.Contains(requestPath, DefaultModels[0]+":generateContent") {
+		t.Errorf("request path = %q, want it to contain %q", requestPath, DefaultModels[0]+":generateContent")
 	}
 	if captured.GenerationConfig == nil || captured.GenerationConfig.ResponseMIMEType != "application/json" {
 		t.Errorf("GenerationConfig = %+v, want responseMimeType application/json", captured.GenerationConfig)
@@ -274,6 +274,49 @@ func TestExtractFields_NoCandidates(t *testing.T) {
 	}
 }
 
+// TestExtractFields_FallsBackAcrossModelsOnRateLimit covers the cross-cutting
+// integration between extraction and gemini: GeminiClient.llm is a
+// gemini.Generator, and NewGeminiClient wires it up as a
+// gemini.FallbackClient internally, so a rate limit on the first configured
+// model must transparently fall through to the second model and still
+// succeed — exactly 2 HTTP calls, in order.
+func TestExtractFields_FallsBackAcrossModelsOnRateLimit(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if len(calls) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `{"fields":[{"key":"invoice_number","value":"INV-1001"}]}`)))
+	}))
+	defer server.Close()
+
+	client := &GeminiClient{
+		llm: gemini.NewFallbackClient("test-api-key", server.URL, []string{"model-a", "model-b"}, http.DefaultClient),
+	}
+
+	result, err := client.ExtractFields(context.Background(), "Invoice #INV-1001")
+	if err != nil {
+		t.Fatalf("ExtractFields unexpected error: %v", err)
+	}
+	if result.Fields["invoice_number"] != "INV-1001" {
+		t.Errorf("Fields = %v, want invoice_number = INV-1001", result.Fields)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls = %v, want exactly 2 HTTP calls (fallback to second model)", calls)
+	}
+	if !strings.Contains(calls[0], "model-a:generateContent") {
+		t.Errorf("calls[0] = %q, want it to contain model-a", calls[0])
+	}
+	if !strings.Contains(calls[1], "model-b:generateContent") {
+		t.Errorf("calls[1] = %q, want it to contain model-b", calls[1])
+	}
+}
+
 // TestExtractFields_LiveAPI is an optional, opt-in live-network test against
 // the real Gemini API. It is skipped unless both GEMINI_API_KEY and
 // EXTRACTION_LIVE_TEST are set, since no live API key is available in this
@@ -285,7 +328,7 @@ func TestExtractFields_LiveAPI(t *testing.T) {
 		t.Skip("set GEMINI_API_KEY and EXTRACTION_LIVE_TEST=1 to run this test against the real Gemini API")
 	}
 
-	client := NewGeminiClient(apiKey, DefaultModel, nil)
+	client := NewGeminiClient(apiKey, DefaultModels, nil)
 	result, err := client.ExtractFields(context.Background(), "Invoice #A-42\nTotal due: $99.50\nDue date: 2026-09-01")
 	if err != nil {
 		t.Fatalf("ExtractFields against live API unexpected error: %v", err)

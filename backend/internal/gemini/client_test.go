@@ -313,3 +313,194 @@ func TestGenerateContent_MalformedResponseBody(t *testing.T) {
 		t.Fatal("GenerateContent expected an error for a malformed response body, got nil")
 	}
 }
+
+// TestGenerateContent_RateLimitError_429Status covers the primary, most
+// realistic rate-limit signal: an HTTP 429 response must surface as a
+// *RateLimitError (not the generic wrapped api-error path), so callers like
+// FallbackClient can distinguish it via errors.As.
+func TestGenerateContent_RateLimitError_429Status(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", "gemini-3.5-flash-lite", server.URL, http.DefaultClient)
+	_, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err == nil {
+		t.Fatal("GenerateContent expected an error for a 429 response, got nil")
+	}
+
+	var rateLimitErr *RateLimitError
+	if !errors.As(err, &rateLimitErr) {
+		t.Fatalf("error = %v (%T), want a *RateLimitError", err, err)
+	}
+	if !strings.Contains(err.Error(), "rate limit exceeded") {
+		t.Errorf("error message = %q, want it to contain the API error message", err.Error())
+	}
+}
+
+// TestGenerateContent_RateLimitError_ResourceExhaustedStatusNon429 covers the
+// secondary signal: Error.Status == "RESOURCE_EXHAUSTED" in the response
+// body must be detected independently of the paired HTTP status, in case
+// Gemini ever reports quota exhaustion under a status other than 429 (e.g. a
+// 503 during backend overload). The 429 case above is the primary/most
+// realistic one; this defends the fallback logic against relying solely on
+// the HTTP status code.
+func TestGenerateContent_RateLimitError_ResourceExhaustedStatusNon429(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"resource exhausted","status":"RESOURCE_EXHAUSTED"}}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("test-api-key", "gemini-3.5-flash-lite", server.URL, http.DefaultClient)
+	_, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err == nil {
+		t.Fatal("GenerateContent expected an error, got nil")
+	}
+
+	var rateLimitErr *RateLimitError
+	if !errors.As(err, &rateLimitErr) {
+		t.Fatalf("error = %v (%T), want a *RateLimitError", err, err)
+	}
+}
+
+// TestFallbackClient_FallsBackOnRateLimit covers the core fallback behavior:
+// the first configured model returns a rate limit, so FallbackClient moves
+// on to the second model and succeeds — exactly 2 HTTP calls, in order.
+func TestFallbackClient_FallsBackOnRateLimit(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if len(calls) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, "second model answer", "STOP")))
+	}))
+	defer server.Close()
+
+	client := NewFallbackClient("test-api-key", server.URL, []string{"model-a", "model-b"}, http.DefaultClient)
+	content, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err != nil {
+		t.Fatalf("GenerateContent unexpected error: %v", err)
+	}
+	if content != "second model answer" {
+		t.Errorf("content = %q, want %q", content, "second model answer")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls = %v, want exactly 2 HTTP calls", calls)
+	}
+	if !strings.Contains(calls[0], "model-a:generateContent") {
+		t.Errorf("calls[0] = %q, want it to contain model-a", calls[0])
+	}
+	if !strings.Contains(calls[1], "model-b:generateContent") {
+		t.Errorf("calls[1] = %q, want it to contain model-b", calls[1])
+	}
+}
+
+// TestFallbackClient_NonRateLimitErrorStopsImmediately covers: the first
+// model returns a non-rate-limit error (e.g. a bad request), so
+// FallbackClient must return that error immediately without trying the
+// second model — exactly 1 HTTP call.
+func TestFallbackClient_NonRateLimitErrorStopsImmediately(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid argument","status":"INVALID_ARGUMENT"}}`))
+	}))
+	defer server.Close()
+
+	client := NewFallbackClient("test-api-key", server.URL, []string{"model-a", "model-b"}, http.DefaultClient)
+	_, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err == nil {
+		t.Fatal("GenerateContent expected an error, got nil")
+	}
+
+	var rateLimitErr *RateLimitError
+	if errors.As(err, &rateLimitErr) {
+		t.Errorf("error = %v, want NOT a *RateLimitError (non-rate-limit failures must not trigger fallback)", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("calls = %v, want exactly 1 HTTP call (no fallback on a non-rate-limit error)", calls)
+	}
+}
+
+// TestFallbackClient_AllModelsRateLimited covers the exhaustion path: every
+// configured model returns a rate limit, so FallbackClient must try all of
+// them (one call per model, in order) and return a clear error naming the
+// last failure.
+func TestFallbackClient_AllModelsRateLimited(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+	}))
+	defer server.Close()
+
+	models := []string{"model-a", "model-b", "model-c"}
+	client := NewFallbackClient("test-api-key", server.URL, models, http.DefaultClient)
+	_, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err == nil {
+		t.Fatal("GenerateContent expected an error when all models are rate limited, got nil")
+	}
+	if !strings.Contains(err.Error(), "rate limited") {
+		t.Errorf("error = %q, want it to mention all models being rate limited", err.Error())
+	}
+
+	var rateLimitErr *RateLimitError
+	if !errors.As(err, &rateLimitErr) {
+		t.Fatalf("error = %v (%T), want it to wrap a *RateLimitError", err, err)
+	}
+
+	if len(calls) != len(models) {
+		t.Fatalf("calls = %v, want exactly %d HTTP calls (one per model)", calls, len(models))
+	}
+	for i, model := range models {
+		if !strings.Contains(calls[i], model+":generateContent") {
+			t.Errorf("calls[%d] = %q, want it to contain %q", i, calls[i], model)
+		}
+	}
+}
+
+// TestFallbackClient_SingleModelBehavesLikeClient covers: a single-element
+// models list must behave identically to using Client directly, so callers
+// can always construct a FallbackClient uniformly regardless of how many
+// models they have configured.
+func TestFallbackClient_SingleModelBehavesLikeClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, "the answer", "STOP")))
+	}))
+	defer server.Close()
+
+	client := NewFallbackClient("test-api-key", server.URL, []string{"only-model"}, http.DefaultClient)
+	content, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err != nil {
+		t.Fatalf("GenerateContent unexpected error: %v", err)
+	}
+	if content != "the answer" {
+		t.Errorf("content = %q, want %q", content, "the answer")
+	}
+}
+
+// TestFallbackClient_NoModels covers the misconfiguration case: an empty
+// models list must return a clear error, not panic.
+func TestFallbackClient_NoModels(t *testing.T) {
+	client := NewFallbackClient("test-api-key", "http://example.invalid", nil, http.DefaultClient)
+	_, err := client.GenerateContent(context.Background(), "system prompt", "some text", nil)
+	if err == nil {
+		t.Fatal("GenerateContent expected an error for an empty models list, got nil")
+	}
+}

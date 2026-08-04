@@ -14,16 +14,46 @@ import (
 	"backend/internal/gemini"
 )
 
-// DefaultModel is the Gemini model used for field extraction. Was
+// DefaultModels is the priority-ordered list of Gemini models tried for
+// field extraction. The first model, gemini-3.1-flash-lite, was chosen over
 // gemini-3.6-flash (confirmed working via a real API response's
-// modelVersion), but switched to gemini-3.1-flash-lite after hitting free-tier
-// rate limits in practice: 3.6-flash is the newer, heavier-weight Flash tier
-// with the tightest free RPM ceiling of the current model lineup, while the
-// "lite" tier exists specifically for higher-throughput/lower-cost use at
-// similar RPD -- a better fit for this app's occasional-call volume. Still
-// supports structured JSON output. Override via GEMINI_EXTRACTION_MODEL if
-// this one also gets rate-limited or is retired.
-const DefaultModel = "gemini-3.1-flash-lite"
+// modelVersion) after hitting free-tier rate limits in practice: 3.6-flash
+// is the newer, heavier-weight Flash tier with the tightest free RPD
+// ceiling of the current model lineup, while the "lite" tier exists
+// specifically for higher-throughput/lower-cost use -- a better fit for
+// this app's occasional-call volume.
+//
+// But a single model wasn't enough: Gemini's free tier still rate-limits
+// gemini-3.1-flash-lite in practice, so this is now a fallback chain (see
+// gemini.FallbackClient), ordered by a real Google AI Studio quota
+// dashboard's per-model RPD (requests/day), since each model name is its
+// own separate quota bucket:
+//
+//	gemini-3.1-flash-lite   15 RPM /  500 RPD
+//	gemini-3.5-flash-lite   15 RPM /  500 RPD
+//	gemini-2.5-flash-lite   10 RPM /   20 RPD
+//	gemini-3-flash           5 RPM /   20 RPD
+//	gemini-3.5-flash         5 RPM /   20 RPD
+//	gemini-2.5-flash         5 RPM /   20 RPD
+//
+// The two "lite" models with the deep 500 RPD quota are tried first, then
+// the remaining lite tier, then the heavier flash tier as a last resort.
+// gemini-3.6-flash is deliberately excluded: it shares the same tight 20
+// RPD ceiling as the other non-lite models, and was already over quota (21
+// of 20 used) on the account this backend uses as of this writing -- the
+// lite-tier models are strictly better free-tier choices, so there's no
+// reason to spend a slot in the default chain on it.
+//
+// Override the whole chain via GEMINI_EXTRACTION_MODEL (a comma-separated
+// list; see config.Load) if these also get rate-limited or retired.
+var DefaultModels = []string{
+	"gemini-3.1-flash-lite",
+	"gemini-3.5-flash-lite",
+	"gemini-2.5-flash-lite",
+	"gemini-3-flash",
+	"gemini-3.5-flash",
+	"gemini-2.5-flash",
+}
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -69,24 +99,29 @@ type RefusalError = gemini.RefusalError
 // GeminiClient calls Gemini's generateContent API with a responseSchema to
 // perform field extraction. It implements Client.
 type GeminiClient struct {
-	llm *gemini.Client
+	llm gemini.Generator
 }
 
 var _ Client = (*GeminiClient)(nil)
 
-// NewGeminiClient builds a GeminiClient targeting model against the real
-// Gemini API base URL. If httpClient is nil, a client with a timeout
-// generous enough for a synchronous pipeline stage that may be extracting
-// fields from a large document is used — Gemini's generation latency is
-// genuinely variable in practice (documented intermittent 20-30s+
-// time-to-first-token, occasionally longer), so this leaves headroom rather
-// than treating a slow-but-real response as a hard failure.
-func NewGeminiClient(apiKey, model string, httpClient *http.Client) *GeminiClient {
+// NewGeminiClient builds a GeminiClient targeting models, in priority
+// order, against the real Gemini API base URL — a rate limit on one model
+// falls back to the next (see gemini.NewFallbackClient; each model name is
+// a separate quota bucket, so this yields real additional capacity, not a
+// retry of the same exhausted quota). A single-element models list behaves
+// identically to targeting one model directly. If httpClient is nil, a
+// client with a timeout generous enough for a synchronous pipeline stage
+// that may be extracting fields from a large document is used — Gemini's
+// generation latency is genuinely variable in practice (documented
+// intermittent 20-30s+ time-to-first-token, occasionally longer), so this
+// leaves headroom rather than treating a slow-but-real response as a hard
+// failure.
+func NewGeminiClient(apiKey string, models []string, httpClient *http.Client) *GeminiClient {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 150 * time.Second}
 	}
 	return &GeminiClient{
-		llm: gemini.NewClient(apiKey, model, defaultBaseURL, httpClient),
+		llm: gemini.NewFallbackClient(apiKey, defaultBaseURL, models, httpClient),
 	}
 }
 

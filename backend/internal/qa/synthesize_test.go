@@ -19,8 +19,7 @@ import (
 // live Gemini API key is available in this sandbox).
 func newTestClient(baseURL string) *GeminiClient {
 	return &GeminiClient{
-		model: DefaultSynthesisModel,
-		llm:   gemini.NewClient("test-api-key", DefaultSynthesisModel, baseURL, http.DefaultClient),
+		llm: gemini.NewClient("test-api-key", DefaultSynthesisModels[0], baseURL, http.DefaultClient),
 	}
 }
 
@@ -280,6 +279,89 @@ func TestSynthesizeAnswer_APIError(t *testing.T) {
 	}
 }
 
+// TestSynthesizeAnswer_FallsBackAcrossModelsOnRateLimit covers the
+// cross-cutting integration between qa and gemini: GeminiClient.llm is a
+// gemini.Generator, and NewGeminiClient wires it up as a
+// gemini.FallbackClient internally, so a rate limit on the first configured
+// model must transparently fall through to the second model and synthesis
+// must still succeed — exactly 2 HTTP calls, in order.
+func TestSynthesizeAnswer_FallsBackAcrossModelsOnRateLimit(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if len(calls) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, "The invoice total is $500.")))
+	}))
+	defer server.Close()
+
+	client := &GeminiClient{
+		llm: gemini.NewFallbackClient("test-api-key", server.URL, []string{"model-a", "model-b"}, http.DefaultClient),
+	}
+
+	answer, err := client.SynthesizeAnswer(context.Background(), "What is the invoice total?", []string{"Invoice total: $500"})
+	if err != nil {
+		t.Fatalf("SynthesizeAnswer unexpected error: %v", err)
+	}
+	if answer != "The invoice total is $500." {
+		t.Errorf("answer = %q, want %q", answer, "The invoice total is $500.")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls = %v, want exactly 2 HTTP calls (fallback to second model)", calls)
+	}
+	if !strings.Contains(calls[0], "model-a:generateContent") {
+		t.Errorf("calls[0] = %q, want it to contain model-a", calls[0])
+	}
+	if !strings.Contains(calls[1], "model-b:generateContent") {
+		t.Errorf("calls[1] = %q, want it to contain model-b", calls[1])
+	}
+}
+
+// TestCheckGrounding_FallsBackAcrossModelsOnRateLimit mirrors
+// TestSynthesizeAnswer_FallsBackAcrossModelsOnRateLimit for the grounding
+// check call path.
+func TestCheckGrounding_FallsBackAcrossModelsOnRateLimit(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if len(calls) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(generateContentResponseWithText(t, `{"grounded":true,"reasoning":"excerpt directly answers the question"}`)))
+	}))
+	defer server.Close()
+
+	client := &GeminiClient{
+		llm: gemini.NewFallbackClient("test-api-key", server.URL, []string{"model-a", "model-b"}, http.DefaultClient),
+	}
+
+	result, err := client.CheckGrounding(context.Background(), "What is the invoice total?", []string{"Invoice total: $500"})
+	if err != nil {
+		t.Fatalf("CheckGrounding unexpected error: %v", err)
+	}
+	if !result.Grounded {
+		t.Error("Grounded = false, want true")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls = %v, want exactly 2 HTTP calls (fallback to second model)", calls)
+	}
+	if !strings.Contains(calls[0], "model-a:generateContent") {
+		t.Errorf("calls[0] = %q, want it to contain model-a", calls[0])
+	}
+	if !strings.Contains(calls[1], "model-b:generateContent") {
+		t.Errorf("calls[1] = %q, want it to contain model-b", calls[1])
+	}
+}
+
 // TestSynthesizeAnswer_LiveAPI is an optional, opt-in live-network test
 // against the real Gemini API, mirroring extraction.TestExtractFields_LiveAPI
 // — skipped unless both GEMINI_API_KEY and QA_LIVE_TEST are set, since no
@@ -290,7 +372,7 @@ func TestSynthesizeAnswer_LiveAPI(t *testing.T) {
 		t.Skip("set GEMINI_API_KEY and QA_LIVE_TEST=1 to run this test against the real Gemini API")
 	}
 
-	client := NewGeminiClient(apiKey, DefaultSynthesisModel, nil)
+	client := NewGeminiClient(apiKey, DefaultSynthesisModels, nil)
 	answer, err := client.SynthesizeAnswer(context.Background(), "What is the total?", []string{"Invoice #A-42, total due: $99.50"})
 	if err != nil {
 		t.Fatalf("SynthesizeAnswer against live API unexpected error: %v", err)
