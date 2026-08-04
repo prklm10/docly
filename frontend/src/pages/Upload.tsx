@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { uploadDocument, retryDocument, getDocumentFields, listDocuments } from "../api/client";
+import { uploadDocument, retryDocument, listDocuments } from "../api/client";
 import type { Document } from "../api/client";
 import { useToast } from "../components/Toast";
 import {
@@ -13,27 +13,31 @@ import {
   RefreshIcon,
 } from "../components/Icons";
 
-/** How often we poll GET /documents/{id}/fields while a document is
- * "processing". Polling is the primary mechanism for detecting completion
- * now that uploads/retries return immediately -- the backend runs
- * extraction+embedding asynchronously after the response. Also reused below
- * for refreshing the "Recent uploads" list while any visible item there is
- * still processing. */
+/** How often we refresh the Recent uploads list while anything in it is
+ * still "processing". Polling this one list is now the only completion
+ * signal on this page -- there is no separate single-document panel to
+ * duplicate it (that duplication was the actual complaint: uploading used
+ * to show a full status panel that repeated exactly what the list below it
+ * already showed). */
 const POLL_INTERVAL_MS = 2_000;
 
-/** How long a document may sit in "processing" before we offer a manual
- * Retry escape hatch. This is generous (3 minutes) because polling is
- * expected to organically pick up completion whenever the LLM pipeline
- * finishes -- this threshold only covers the genuinely-stuck case. */
+/** How long a document may sit in "processing" before its card offers a
+ * manual Retry action instead of just a spinner. Generous (3 minutes)
+ * because polling is expected to organically pick up completion whenever
+ * the LLM pipeline finishes -- this only covers the genuinely-stuck case.
+ * Measured from the document's own created_at, not from when polling
+ * started, so it stays correct even across a page refresh. */
 const STUCK_THRESHOLD_MS = 180_000;
 
 const ACCEPTED_EXTENSIONS = ".pdf,.doc,.docx,.txt";
 
-/** How many of the most recently uploaded documents to show in the "Recent
- * uploads" dashboard section below the dropzone. */
+/** How many of the most recently uploaded documents to show. */
 const RECENT_LIMIT = 5;
 
-type Phase = "idle" | "uploading" | "done" | "upload-error";
+/** How long the just-uploaded card keeps its highlight ring. */
+const HIGHLIGHT_MS = 4_000;
+
+type UploadPhase = "idle" | "uploading" | "upload-error";
 
 /** Friendly, short relative timestamp for a document card ("Just now", "5m
  * ago", "3h ago", "2d ago"), falling back to a plain date once it's more
@@ -53,26 +57,26 @@ function formatRelativeTime(iso: string): string {
   return new Date(iso).toLocaleDateString();
 }
 
+function isStuck(doc: Document): boolean {
+  if (doc.status !== "processing") return false;
+  const startedAt = new Date(doc.created_at).getTime();
+  if (Number.isNaN(startedAt)) return false;
+  return Date.now() - startedAt >= STUCK_THRESHOLD_MS;
+}
+
 export default function Upload() {
   const { showToast } = useToast();
 
   const [file, setFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [document, setDocument] = useState<Document | null>(null);
+  const [phase, setPhase] = useState<UploadPhase>("idle");
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [stuck, setStuck] = useState(false);
-  const [retrying, setRetrying] = useState(false);
-  const [retryError, setRetryError] = useState<string | null>(null);
-  // Bumped on every manual retry so the poll effect below tears down and
-  // re-arms even when the document's id/status haven't changed (e.g.
-  // retrying a document that's still reported as "processing").
-  const [pollGeneration, setPollGeneration] = useState(0);
 
-  // "Recent uploads" dashboard list -- the last few documents uploaded,
-  // independent of whatever the single-document panel above is doing.
   const [recentDocs, setRecentDocs] = useState<Document[]>([]);
   const [recentLoaded, setRecentLoaded] = useState(false);
+  const [highlightId, setHighlightId] = useState<number | null>(null);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadRecent = useCallback(async () => {
     try {
@@ -86,18 +90,21 @@ export default function Upload() {
     }
   }, []);
 
-  // Initial fetch of the recent uploads list on mount.
   useEffect(() => {
     loadRecent();
   }, [loadRecent]);
 
-  // Poll the recent uploads list every 2s while any visible item there is
-  // still "processing", so status changes (ready/failed) show up without a
-  // manual refresh. Reuses the same interval + cleanup + cancelled-flag
-  // pattern as the single-document poll below, just applied to a list
-  // refresh instead of a single GET. The dependency is a derived
-  // id:status key (not the array itself) so the interval is only torn down
-  // and rearmed when a status actually changes -- not on every tick.
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
+
+  // Poll the recent list every 2s while anything visible is still
+  // "processing", so status changes (ready/failed) show up without a manual
+  // refresh. Dependency is a derived id:status key rather than the array
+  // itself, so the interval is only torn down/rearmed when a status
+  // actually changes, not on every tick.
   const recentStatusKey = recentDocs.map((d) => `${d.id}:${d.status}`).join(",");
   useEffect(() => {
     const hasProcessing = recentDocs.some((d) => d.status === "processing");
@@ -120,51 +127,6 @@ export default function Upload() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recentStatusKey]);
-
-  // Poll GET /documents/{id}/fields while the document is processing, until
-  // it reaches "ready" or "failed". Cleans up on unmount and whenever a new
-  // poll sequence starts (dependency change below tears down the previous
-  // interval before this effect re-runs). The `cancelled` flag additionally
-  // guards every setState inside the interval callback so an in-flight
-  // request that resolves after teardown (including React 19 StrictMode's
-  // dev-mode double-invoke) is a no-op instead of a leak.
-  useEffect(() => {
-    if (!document || document.status !== "processing") return;
-
-    let cancelled = false;
-    const docId = document.id;
-    const startedAt = Date.now();
-    setStuck(false);
-
-    const intervalId = setInterval(async () => {
-      try {
-        const result = await getDocumentFields(docId);
-        if (cancelled) return;
-        setDocument((prev) =>
-          prev && prev.id === docId
-            ? {
-                ...prev,
-                status: result.status,
-                fields: result.fields,
-                error_message: result.error_message,
-              }
-            : prev,
-        );
-        if (result.status === "processing") {
-          if (Date.now() - startedAt >= STUCK_THRESHOLD_MS && !cancelled) {
-            setStuck(true);
-          }
-        }
-      } catch {
-        // Transient network hiccup -- keep polling, the next tick will retry.
-      }
-    }, POLL_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      clearInterval(intervalId);
-    };
-  }, [document?.id, document?.status, pollGeneration]);
 
   function handleDragOver(e: DragEvent<HTMLLabelElement>) {
     e.preventDefault();
@@ -189,18 +151,20 @@ export default function Upload() {
 
     setPhase("uploading");
     setUploadError(null);
-    setDocument(null);
-    setRetryError(null);
-    setStuck(false);
 
     try {
       const doc = await uploadDocument(file);
-      setDocument(doc);
-      setPhase("done");
+      setPhase("idle");
+      setFile(null);
       showToast("Upload received — processing now", "success");
+
+      setHighlightId(doc.id);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => setHighlightId(null), HIGHLIGHT_MS);
+
       // Refresh the recent list right away so the new upload shows up
       // without waiting for its own poll cycle.
-      loadRecent();
+      await loadRecent();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Upload failed";
       setPhase("upload-error");
@@ -209,19 +173,16 @@ export default function Upload() {
     }
   }
 
-  async function handleRetry() {
-    if (!document) return;
-    setRetrying(true);
-    setRetryError(null);
+  async function handleRetry(id: number) {
+    setRetryingId(id);
     try {
-      const updated = await retryDocument(document.id);
-      setDocument(updated);
-      setStuck(false);
-      setPollGeneration((n) => n + 1);
+      await retryDocument(id);
+      await loadRecent();
+      showToast("Retrying extraction", "info");
     } catch (err) {
-      setRetryError(err instanceof Error ? err.message : "Retry failed");
+      showToast(err instanceof Error ? err.message : "Retry failed", "error");
     } finally {
-      setRetrying(false);
+      setRetryingId(null);
     }
   }
 
@@ -256,11 +217,7 @@ export default function Upload() {
           {file && <span className="dropzone-file">{file.name}</span>}
         </label>
 
-        <button
-          type="submit"
-          className="btn-primary"
-          disabled={!file || phase === "uploading"}
-        >
+        <button type="submit" className="btn-primary" disabled={!file || phase === "uploading"}>
           {phase === "uploading" ? "Uploading…" : "Upload"}
         </button>
       </form>
@@ -269,7 +226,7 @@ export default function Upload() {
         <section className="pipeline fade-in">
           <span className="pipeline-spinner" />
           <p className="pipeline-label" role="status">
-            Uploading and processing…
+            Uploading…
           </p>
         </section>
       )}
@@ -279,83 +236,6 @@ export default function Upload() {
           <AlertCircleIcon size={18} />
           <p>{uploadError}</p>
         </div>
-      )}
-
-      {document && (
-        <section className="card fade-in">
-          <h2>{document.filename}</h2>
-          <p>
-            <span className={`status-badge status-${document.status}`}>
-              {document.status === "ready" && <CheckCircleIcon size={14} />}
-              {document.status === "failed" && <AlertCircleIcon size={14} />}
-              {document.status}
-            </span>
-          </p>
-
-          {document.status === "processing" && !stuck && (
-            <div className="pipeline">
-              <span className="pipeline-spinner" />
-              <p className="pipeline-label" role="status">
-                We&rsquo;re reading through it now — this usually takes under a minute.
-              </p>
-            </div>
-          )}
-
-          {document.status === "processing" && stuck && (
-            <div className="panel error-box">
-              <AlertCircleIcon size={18} />
-              <div>
-                <p>Taking longer than expected…</p>
-                <button onClick={handleRetry} disabled={retrying}>
-                  <RefreshIcon size={16} />
-                  {retrying ? "Retrying…" : "Retry"}
-                </button>
-                {retryError && <p>{retryError}</p>}
-              </div>
-            </div>
-          )}
-
-          {document.status === "failed" && (
-            <div className="panel error-box">
-              <AlertCircleIcon size={18} />
-              <div>
-                <p>{document.error_message ?? "Extraction failed."}</p>
-                <button onClick={handleRetry} disabled={retrying}>
-                  <RefreshIcon size={16} />
-                  {retrying ? "Retrying…" : "Retry"}
-                </button>
-                {retryError && <p>{retryError}</p>}
-              </div>
-            </div>
-          )}
-
-          {document.status === "ready" && (
-            <div className="fade-in">
-              <p>
-                <CheckCircleIcon size={16} /> Extraction complete.
-              </p>
-              {Object.keys(document.fields).length === 0 ? (
-                <p className="field-list-empty">
-                  No fields were extracted from this document.
-                </p>
-              ) : (
-                <dl className="field-list">
-                  {Object.entries(document.fields).map(([key, value]) => (
-                    <div key={key}>
-                      <dt>{key}</dt>
-                      <dd>{value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-              <p>
-                <Link to={`/documents/${document.id}`}>
-                  View / edit extracted fields
-                </Link>
-              </p>
-            </div>
-          )}
-        </section>
       )}
 
       <section className="recent-uploads">
@@ -370,20 +250,43 @@ export default function Upload() {
 
         {hasRecentDocs && (
           <div className="doc-grid">
-            {recentDocs.map((doc) => (
-              <Link key={doc.id} to={`/documents/${doc.id}`} className="doc-card">
-                <FileIcon size={22} className="doc-card-icon" />
-                <span className="doc-card-name">{doc.filename}</span>
-                <span className="doc-card-meta">{formatRelativeTime(doc.created_at)}</span>
-                <div className="doc-card-footer">
-                  <span className={`status-badge status-${doc.status}`}>
-                    {doc.status === "ready" && <CheckCircleIcon size={12} />}
-                    {doc.status === "failed" && <AlertCircleIcon size={12} />}
-                    {doc.status}
-                  </span>
+            {recentDocs.map((doc) => {
+              const stuck = isStuck(doc);
+              return (
+                <div
+                  key={doc.id}
+                  className={`doc-card${doc.id === highlightId ? " doc-card--new pop-in" : ""}`}
+                >
+                  <Link to={`/documents/${doc.id}`} className="doc-card-link-area">
+                    <FileIcon size={22} className="doc-card-icon" />
+                    <span className="doc-card-name">{doc.filename}</span>
+                    <span className="doc-card-meta">{formatRelativeTime(doc.created_at)}</span>
+                  </Link>
+                  <div className="doc-card-footer">
+                    <span className={`status-badge status-${doc.status}`}>
+                      {doc.status === "processing" && !stuck && <span className="pipeline-spinner" />}
+                      {doc.status === "ready" && <CheckCircleIcon size={12} />}
+                      {(doc.status === "failed" || stuck) && <AlertCircleIcon size={12} />}
+                      {stuck ? "taking a while" : doc.status}
+                    </span>
+                    {(doc.status === "failed" || stuck) && (
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => handleRetry(doc.id)}
+                        disabled={retryingId === doc.id}
+                      >
+                        <RefreshIcon size={13} />
+                        {retryingId === doc.id ? "Retrying…" : "Retry"}
+                      </button>
+                    )}
+                  </div>
+                  {doc.status === "failed" && doc.error_message && (
+                    <p className="doc-card-error">{doc.error_message}</p>
+                  )}
                 </div>
-              </Link>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

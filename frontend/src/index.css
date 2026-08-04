@@ -393,6 +393,14 @@ select:focus-visible {
   font-weight: 600;
 }
 
+/* A tiny spinner sized for use inline inside a .status-badge, rather than
+   the larger standalone .pipeline-spinner. */
+.status-badge .pipeline-spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 2px;
+}
+
 .status-processing {
   background: var(--color-warning-bg);
   color: var(--color-warning-text);
@@ -621,6 +629,38 @@ select:focus-visible {
 .doc-card:hover {
   transform: translateY(-3px);
   box-shadow: var(--shadow-md);
+}
+
+/* Applied briefly to a just-uploaded card so it's obvious which one is new,
+   without needing a separate detail panel duplicating the same status. */
+.doc-card--new {
+  box-shadow: 0 0 0 2.5px var(--color-accent), var(--shadow-md);
+}
+
+.btn-sm {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+}
+
+/* Used when .doc-card is a plain container (not itself a link) because its
+   footer needs an interactive button alongside the link -- an <a> cannot
+   validly contain a <button>. The link area covers everything above the
+   footer. */
+.doc-card-link-area {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  text-decoration: none;
+  color: inherit;
+}
+
+.doc-card-error {
+  font-size: 0.78rem;
+  color: var(--color-danger-text);
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .doc-card-icon {
