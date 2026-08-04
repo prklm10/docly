@@ -37,9 +37,16 @@ export interface ListDocumentsResponse {
 }
 
 export interface ListDocumentsParams {
-  /** Field name to filter on, exact match against `value`. */
+  /** Field name to filter on, compared against `value` per `op`. */
   field?: string;
   value?: string;
+  /** How `value` is compared against the field: exact match, a
+   * case-insensitive substring match, or a numeric comparison (after
+   * stripping non-numeric characters from both sides, so free-text
+   * LLM-extracted amounts like "$4,756.54" can be compared). Defaults to
+   * "eq" server-side when omitted -- matches the original exact-match-only
+   * behavior. */
+  op?: "eq" | "contains" | "gt" | "gte" | "lt" | "lte";
   /** Sortable column name; prefix with "-" for descending. */
   sort?: string;
 }
@@ -114,6 +121,7 @@ export async function listDocuments(
   const query = new URLSearchParams();
   if (params?.field) query.set("field", params.field);
   if (params?.value) query.set("value", params.value);
+  if (params?.op) query.set("op", params.op);
   if (params?.sort) query.set("sort", params.sort);
   const qs = query.toString();
 

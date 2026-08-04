@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { listDocuments } from "../api/client";
-import type { Document } from "../api/client";
+import type { Document, ListDocumentsParams } from "../api/client";
 import { FileIcon, FolderIcon, SearchIcon } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
@@ -18,6 +18,18 @@ const SORT_OPTIONS: { value: string; label: string }[] = [
   { value: "status", label: "Status" },
 ];
 
+/** Filter operator dropdown options. Each maps directly onto the `op` query
+ * param the backend understands -- see ListDocumentsParams in api/client.ts.
+ * "eq" is the default, matching the original exact-match-only behavior. */
+const FILTER_OP_OPTIONS: { value: ListDocumentsParams["op"]; label: string }[] = [
+  { value: "eq", label: "Equals" },
+  { value: "contains", label: "Contains" },
+  { value: "gt", label: "Greater than" },
+  { value: "gte", label: "Greater than or equal" },
+  { value: "lt", label: "Less than" },
+  { value: "lte", label: "Less than or equal" },
+];
+
 export default function Documents() {
   const { showToast } = useToast();
   const [documents, setDocuments] = useState<Document[]>([]);
@@ -26,7 +38,12 @@ export default function Documents() {
 
   const [filterField, setFilterField] = useState("");
   const [filterValue, setFilterValue] = useState("");
-  const [activeFilter, setActiveFilter] = useState<{ field: string; value: string } | null>(null);
+  const [filterOp, setFilterOp] = useState<NonNullable<ListDocumentsParams["op"]>>("eq");
+  const [activeFilter, setActiveFilter] = useState<{
+    field: string;
+    value: string;
+    op: NonNullable<ListDocumentsParams["op"]>;
+  } | null>(null);
 
   const [sort, setSort] = useState("-created_at");
 
@@ -52,7 +69,10 @@ export default function Documents() {
   const loadIdRef = useRef(0);
 
   const load = useCallback(
-    async (filter: { field: string; value: string } | null, sortParam: string) => {
+    async (
+      filter: { field: string; value: string; op: NonNullable<ListDocumentsParams["op"]> } | null,
+      sortParam: string,
+    ) => {
       const loadId = ++loadIdRef.current;
       setLoadState("loading");
       setLoadError(null);
@@ -60,6 +80,7 @@ export default function Documents() {
         const result = await listDocuments({
           field: filter?.field || undefined,
           value: filter?.value || undefined,
+          op: filter?.field ? filter.op : undefined,
           sort: sortParam || undefined,
         });
         if (loadIdRef.current !== loadId) return;
@@ -93,7 +114,7 @@ export default function Documents() {
 
   function handleFilterSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const next = filterField && filterValue ? { field: filterField, value: filterValue } : null;
+    const next = filterField && filterValue ? { field: filterField, value: filterValue, op: filterOp } : null;
     setActiveFilter(next);
     load(next, sort);
   }
@@ -101,6 +122,7 @@ export default function Documents() {
   function handleClearFilter() {
     setFilterField("");
     setFilterValue("");
+    setFilterOp("eq");
     setActiveFilter(null);
     load(null, sort);
   }
@@ -132,6 +154,18 @@ export default function Documents() {
           {knownFieldNames.map((name) => (
             <option key={name} value={name}>
               {name}
+            </option>
+          ))}
+        </select>
+        <label htmlFor="filter-op">Operator</label>
+        <select
+          id="filter-op"
+          value={filterOp}
+          onChange={(e) => setFilterOp(e.target.value as NonNullable<ListDocumentsParams["op"]>)}
+        >
+          {FILTER_OP_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
             </option>
           ))}
         </select>

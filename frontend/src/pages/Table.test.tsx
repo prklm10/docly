@@ -72,6 +72,13 @@ describe("Table page", () => {
     expect(findCardByHref("/documents/1")).toBeInTheDocument();
     expect(findCardByHref("/documents/2")).toBeInTheDocument();
 
+    // The operator selector defaults to "Equals" -- left untouched here, so
+    // this covers backward compatibility: submitting the filter form without
+    // ever touching the operator must behave exactly like the pre-operator
+    // exact-match-only filter (both in what's sent, and in the resulting
+    // narrowed list).
+    expect(screen.getByLabelText(/^operator$/i)).toHaveValue("eq");
+
     const user = userEvent.setup();
     await user.selectOptions(screen.getByLabelText(/^field$/i), "vendor");
     await user.type(screen.getByLabelText(/^value$/i), "Acme Corp Inc.");
@@ -79,7 +86,40 @@ describe("Table page", () => {
 
     await waitFor(() =>
       expect(mockedListDocuments).toHaveBeenCalledWith(
-        expect.objectContaining({ field: "vendor", value: "Acme Corp Inc." }),
+        expect.objectContaining({ field: "vendor", value: "Acme Corp Inc.", op: "eq" }),
+      ),
+    );
+
+    await waitFor(() => expect(screen.queryByText("invoice-2.pdf")).not.toBeInTheDocument());
+    expect(screen.getByText("invoice-1.pdf")).toBeInTheDocument();
+  });
+
+  it("passes the selected operator (e.g. contains) to listDocuments when submitting the filter form", async () => {
+    const allDocs = [
+      makeDocument({ id: 1, filename: "invoice-1.pdf", fields: { vendor: "Acme Corp Inc." } }),
+      makeDocument({ id: 2, filename: "invoice-2.pdf", fields: { vendor: "Other Co" } }),
+    ];
+    const filteredDocs = [allDocs[0]];
+
+    mockedListDocuments.mockImplementation((params) => {
+      if (params?.field === "vendor" && params?.value === "Acme" && params?.op === "contains") {
+        return Promise.resolve({ documents: filteredDocs });
+      }
+      return Promise.resolve({ documents: allDocs });
+    });
+
+    renderTable();
+    await screen.findByText("invoice-1.pdf");
+
+    const user = userEvent.setup();
+    await user.selectOptions(screen.getByLabelText(/^field$/i), "vendor");
+    await user.selectOptions(screen.getByLabelText(/^operator$/i), "Contains");
+    await user.type(screen.getByLabelText(/^value$/i), "Acme");
+    await user.click(screen.getByRole("button", { name: /^filter$/i }));
+
+    await waitFor(() =>
+      expect(mockedListDocuments).toHaveBeenCalledWith(
+        expect.objectContaining({ field: "vendor", value: "Acme", op: "contains" }),
       ),
     );
 
