@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { listDocuments } from "../api/client";
 import type { Document } from "../api/client";
 import { FileIcon, FolderIcon, SearchIcon } from "../components/Icons";
+import { useToast } from "../components/Toast";
 
 type LoadState = "loading" | "loaded" | "load-error";
 
@@ -18,6 +19,7 @@ const SORT_OPTIONS: { value: string; label: string }[] = [
 ];
 
 export default function Documents() {
+  const { showToast } = useToast();
   const [documents, setDocuments] = useState<Document[]>([]);
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -73,11 +75,13 @@ export default function Documents() {
         });
       } catch (err) {
         if (loadIdRef.current !== loadId) return;
+        const message = err instanceof Error ? err.message : "Failed to load documents";
         setLoadState("load-error");
-        setLoadError(err instanceof Error ? err.message : "Failed to load documents");
+        setLoadError(message);
+        showToast(message, "error");
       }
     },
-    [],
+    [showToast],
   );
 
   useEffect(() => {

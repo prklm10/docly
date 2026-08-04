@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { askQuestion } from "../api/client";
 import { AlertCircleIcon, ChatIcon, CheckCircleIcon, SendIcon } from "../components/Icons";
+import { useToast } from "../components/Toast";
 
 type TurnStatus = "pending" | "done" | "error";
 
@@ -22,6 +23,7 @@ interface ConversationTurn {
 let nextTurnId = 0;
 
 export default function Ask() {
+  const { showToast } = useToast();
   const [question, setQuestion] = useState("");
   const [conversation, setConversation] = useState<ConversationTurn[]>([]);
   const inputId = useId();
@@ -51,17 +53,11 @@ export default function Ask() {
         ),
       );
     } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to get an answer";
       setConversation((prev) =>
-        prev.map((turn) =>
-          turn.id === id
-            ? {
-                ...turn,
-                status: "error",
-                errorMessage: err instanceof Error ? err.message : "Failed to get an answer",
-              }
-            : turn,
-        ),
+        prev.map((turn) => (turn.id === id ? { ...turn, status: "error", errorMessage: message } : turn)),
       );
+      showToast(message, "error");
     }
   }
 

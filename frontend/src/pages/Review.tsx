@@ -40,6 +40,7 @@ export default function Review() {
       if (Number.isNaN(documentId)) {
         setLoadState("load-error");
         setLoadError("Invalid document id");
+        showToast("Invalid document id", "error");
         return;
       }
       setLoadState("loading");
@@ -51,8 +52,10 @@ export default function Review() {
         setLoadState("loaded");
       } catch (err) {
         if (cancelled) return;
+        const message = err instanceof Error ? err.message : "Failed to load document";
         setLoadState("load-error");
-        setLoadError(err instanceof Error ? err.message : "Failed to load document");
+        setLoadError(message);
+        showToast(message, "error");
       }
     }
 
@@ -112,7 +115,9 @@ export default function Review() {
       setStuck(false);
       setPollGeneration((n) => n + 1);
     } catch (err) {
-      setRetryError(err instanceof Error ? err.message : "Retry failed");
+      const message = err instanceof Error ? err.message : "Retry failed";
+      setRetryError(message);
+      showToast(message, "error");
     } finally {
       setRetrying(false);
     }

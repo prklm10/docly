@@ -5,16 +5,21 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import Table from "./Table";
 import * as apiClient from "../api/client";
 import type { Document } from "../api/client";
+import { ToastProvider } from "../components/Toast";
 
 vi.mock("../api/client");
 
 const mockedListDocuments = vi.mocked(apiClient.listDocuments);
 
+// Documents (Table.tsx) calls useToast() (see Toast.tsx) -- Layout.tsx
+// normally mounts the provider, so tests rendering it standalone need one.
 function renderTable() {
   return render(
-    <MemoryRouter>
-      <Table />
-    </MemoryRouter>,
+    <ToastProvider>
+      <MemoryRouter>
+        <Table />
+      </MemoryRouter>
+    </ToastProvider>,
   );
 }
 

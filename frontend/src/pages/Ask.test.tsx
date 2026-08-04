@@ -1,20 +1,25 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import Ask from "./Ask";
 import * as apiClient from "../api/client";
 import type { QueryResponse } from "../api/client";
+import { ToastProvider } from "../components/Toast";
 
 vi.mock("../api/client");
 
 const mockedAskQuestion = vi.mocked(apiClient.askQuestion);
 
+// Ask calls useToast() (see Toast.tsx) -- Layout.tsx normally mounts the
+// provider, so tests that render Ask standalone need to supply one.
 function renderAsk() {
   return render(
-    <MemoryRouter>
-      <Ask />
-    </MemoryRouter>,
+    <ToastProvider>
+      <MemoryRouter>
+        <Ask />
+      </MemoryRouter>
+    </ToastProvider>,
   );
 }
 
@@ -91,7 +96,11 @@ describe("Ask page", () => {
     renderAsk();
     await submitQuestion("What was the total on the Acme invoice?");
 
-    expect(await screen.findByText(/network error/i)).toBeInTheDocument();
+    // The same message also fires as a toast (see Ask.tsx), so scope the
+    // query to the inline panel to avoid ambiguously matching both.
+    await waitFor(() => expect(document.querySelector(".qa-answer .error-box")).not.toBeNull());
+    const panel = document.querySelector(".qa-answer .error-box") as HTMLElement;
+    expect(within(panel).getByText("Network error")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 

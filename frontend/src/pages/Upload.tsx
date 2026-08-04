@@ -82,13 +82,15 @@ export default function Upload() {
     try {
       const result = await listDocuments({ sort: "-created_at" });
       setRecentDocs(result.documents.slice(0, RECENT_LIMIT));
-    } catch {
-      // A transient failure here shouldn't block the rest of the page --
-      // just leave whatever recent list we already had in place.
+    } catch (err) {
+      // Leave whatever recent list we already had in place, but this is a
+      // one-shot call (mount + post-upload refresh, not the 2s poll tick
+      // below) so a toast here is meaningful, not spammy.
+      showToast(err instanceof Error ? err.message : "Failed to load recent uploads", "error");
     } finally {
       setRecentLoaded(true);
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     loadRecent();
