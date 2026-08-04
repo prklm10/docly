@@ -5,18 +5,24 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import Upload from "./Upload";
 import * as apiClient from "../api/client";
 import type { Document, DocumentFields } from "../api/client";
+import { ToastProvider } from "../components/Toast";
 
 vi.mock("../api/client");
 
 const mockedUploadDocument = vi.mocked(apiClient.uploadDocument);
 const mockedRetryDocument = vi.mocked(apiClient.retryDocument);
 const mockedGetDocumentFields = vi.mocked(apiClient.getDocumentFields);
+const mockedListDocuments = vi.mocked(apiClient.listDocuments);
 
+// Upload now calls useToast() (see Toast.tsx) -- Layout.tsx normally mounts
+// the provider, so tests that render Upload standalone need to supply one.
 function renderUpload() {
   return render(
-    <MemoryRouter>
-      <Upload />
-    </MemoryRouter>,
+    <ToastProvider>
+      <MemoryRouter>
+        <Upload />
+      </MemoryRouter>
+    </ToastProvider>,
   );
 }
 
@@ -51,6 +57,10 @@ function makeFields(overrides: Partial<DocumentFields> = {}): DocumentFields {
 describe("Upload page", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // The page fetches the "Recent uploads" list on mount (and refetches it
+    // after a successful upload). Default to an empty list so tests that
+    // don't care about it aren't tripped up by an unmocked rejection.
+    mockedListDocuments.mockResolvedValue({ documents: [] });
   });
 
   it("shows a processing state while the upload is in flight, then shows extracted fields once ready", async () => {
@@ -255,5 +265,48 @@ describe("Upload page", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("recent uploads", () => {
+    it("renders the last uploaded documents as cards", async () => {
+      mockedListDocuments.mockResolvedValue({
+        documents: [
+          makeDocument({ id: 10, filename: "alpha.pdf", status: "ready" }),
+          makeDocument({ id: 11, filename: "beta.pdf", status: "processing" }),
+        ],
+      });
+
+      renderUpload();
+
+      const alphaName = await screen.findByText("alpha.pdf");
+      expect(alphaName.closest("a")).toHaveAttribute("href", "/documents/10");
+      expect(screen.getByText("beta.pdf").closest("a")).toHaveAttribute(
+        "href",
+        "/documents/11",
+      );
+      expect(mockedListDocuments).toHaveBeenCalledWith({ sort: "-created_at" });
+    });
+
+    it("shows an empty state when there are no recent uploads yet", async () => {
+      mockedListDocuments.mockResolvedValue({ documents: [] });
+
+      renderUpload();
+
+      expect(await screen.findByText(/nothing uploaded yet/i)).toBeInTheDocument();
+    });
+
+    it("refetches the recent uploads list after a new upload succeeds", async () => {
+      mockedListDocuments.mockResolvedValue({ documents: [] });
+      mockedUploadDocument.mockResolvedValue(makeDocument({ status: "ready", fields: {} }));
+
+      renderUpload();
+      await screen.findByText(/nothing uploaded yet/i);
+      expect(mockedListDocuments).toHaveBeenCalledTimes(1);
+
+      const file = new File(["hello"], "invoice.pdf", { type: "application/pdf" });
+      await selectAndSubmit(file);
+
+      await waitFor(() => expect(mockedListDocuments).toHaveBeenCalledTimes(2));
+    });
   });
 });
