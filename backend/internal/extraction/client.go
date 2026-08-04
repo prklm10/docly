@@ -14,11 +14,16 @@ import (
 	"backend/internal/gemini"
 )
 
-// DefaultModel is the Gemini model used for field extraction. Confirmed
-// working against the live API (see modelVersion in a real response) and
-// supports structured JSON output, appropriate for a synchronous per-upload
-// pipeline stage.
-const DefaultModel = "gemini-3.6-flash"
+// DefaultModel is the Gemini model used for field extraction. Was
+// gemini-3.6-flash (confirmed working via a real API response's
+// modelVersion), but switched to gemini-3.1-flash-lite after hitting free-tier
+// rate limits in practice: 3.6-flash is the newer, heavier-weight Flash tier
+// with the tightest free RPM ceiling of the current model lineup, while the
+// "lite" tier exists specifically for higher-throughput/lower-cost use at
+// similar RPD -- a better fit for this app's occasional-call volume. Still
+// supports structured JSON output. Override via GEMINI_EXTRACTION_MODEL if
+// this one also gets rate-limited or is retired.
+const DefaultModel = "gemini-3.1-flash-lite"
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 

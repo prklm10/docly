@@ -13,10 +13,12 @@ import (
 
 // DefaultSynthesisModel is the Gemini model used for both the grounding
 // check and answer synthesis. Same model as extraction.DefaultModel
-// (gemini-3.6-flash), confirmed working against the live API — and
-// structured-output-capable for the grounding check's constrained
-// yes/no+reasoning shape.
-const DefaultSynthesisModel = "gemini-3.6-flash"
+// (gemini-3.1-flash-lite) -- switched from gemini-3.6-flash after hitting
+// free-tier rate limits in practice; see extraction.DefaultModel's doc
+// comment for the full rationale. Still structured-output-capable for the
+// grounding check's constrained yes/no+reasoning shape. Override via
+// GEMINI_SYNTHESIS_MODEL if needed.
+const DefaultSynthesisModel = "gemini-3.1-flash-lite"
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 
