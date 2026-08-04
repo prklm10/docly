@@ -18,10 +18,12 @@ function renderAsk() {
   );
 }
 
-async function askQuestion(text: string) {
+async function submitQuestion(text: string) {
   const user = userEvent.setup();
-  await user.type(screen.getByLabelText(/question/i), text);
-  await user.click(screen.getByRole("button", { name: /^ask$/i }));
+  const input = screen.getByLabelText(/question/i);
+  await user.clear(input);
+  await user.type(input, text);
+  await user.click(screen.getByRole("button", { name: /ask/i }));
 }
 
 describe("Ask page", () => {
@@ -29,7 +31,12 @@ describe("Ask page", () => {
     vi.clearAllMocks();
   });
 
-  it("renders an answer with a clickable citation linking to the cited document's Review view", async () => {
+  it("shows an empty state before any question has been asked", () => {
+    renderAsk();
+    expect(screen.getByText(/ask anything about your uploaded documents/i)).toBeInTheDocument();
+  });
+
+  it("renders the question as a bubble and, once resolved, an answer with a clickable citation linking to the cited document", async () => {
     let resolveAsk!: (res: QueryResponse) => void;
     mockedAskQuestion.mockReturnValue(
       new Promise<QueryResponse>((resolve) => {
@@ -38,7 +45,10 @@ describe("Ask page", () => {
     );
 
     renderAsk();
-    await askQuestion("What was the total on the Acme invoice?");
+    await submitQuestion("What was the total on the Acme invoice?");
+
+    // The question itself is rendered as its own bubble.
+    expect(screen.getByText("What was the total on the Acme invoice?")).toBeInTheDocument();
 
     // Loading state is distinct and visible while waiting.
     expect(await screen.findByRole("status")).toHaveTextContent(/thinking/i);
@@ -64,7 +74,7 @@ describe("Ask page", () => {
     });
 
     renderAsk();
-    await askQuestion("What is the capital of France?");
+    await submitQuestion("What is the capital of France?");
 
     expect(
       await screen.findByText(/no relevant documents were found for this question/i),
@@ -73,5 +83,44 @@ describe("Ask page", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     // No citation links rendered for a no-match response.
     expect(screen.queryByRole("link", { name: /document #/i })).not.toBeInTheDocument();
+  });
+
+  it("shows a distinct error panel when the API call itself fails", async () => {
+    mockedAskQuestion.mockRejectedValue(new Error("Network error"));
+
+    renderAsk();
+    await submitQuestion("What was the total on the Acme invoice?");
+
+    expect(await screen.findByText(/network error/i)).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("preserves conversation history: asking a second question appends a new turn without removing the first", async () => {
+    mockedAskQuestion.mockResolvedValueOnce({
+      answer: "The total on the Acme invoice was $100.00.",
+      found: true,
+      citations: [42],
+    });
+
+    renderAsk();
+    await submitQuestion("What was the total on the Acme invoice?");
+    expect(await screen.findByText(/the total on the acme invoice was \$100\.00/i)).toBeInTheDocument();
+
+    mockedAskQuestion.mockResolvedValueOnce({
+      answer: "No relevant documents were found for this question.",
+      found: false,
+    });
+
+    await submitQuestion("What is the capital of France?");
+    expect(
+      await screen.findByText(/no relevant documents were found for this question/i),
+    ).toBeInTheDocument();
+
+    // Both questions and both answers remain visible in the history.
+    expect(screen.getByText("What was the total on the Acme invoice?")).toBeInTheDocument();
+    expect(screen.getByText("What is the capital of France?")).toBeInTheDocument();
+    expect(screen.getByText(/the total on the acme invoice was \$100\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/no relevant documents were found for this question/i)).toBeInTheDocument();
+    expect(mockedAskQuestion).toHaveBeenCalledTimes(2);
   });
 });

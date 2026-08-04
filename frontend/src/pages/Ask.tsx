@@ -1,32 +1,67 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { askQuestion } from "../api/client";
-import type { QueryResponse } from "../api/client";
+import { AlertCircleIcon, ChatIcon, CheckCircleIcon, SendIcon } from "../components/Icons";
 
-type Phase = "idle" | "asking" | "answered" | "ask-error";
+type TurnStatus = "pending" | "done" | "error";
+
+/** One question and its (eventually arriving) answer. Each turn tracks its
+ * own status so several questions can be in flight at once without one
+ * request's result clobbering another's. */
+interface ConversationTurn {
+  id: number;
+  question: string;
+  status: TurnStatus;
+  answer?: string;
+  found?: boolean;
+  citations?: number[];
+  errorMessage?: string;
+}
+
+let nextTurnId = 0;
 
 export default function Ask() {
   const [question, setQuestion] = useState("");
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [result, setResult] = useState<QueryResponse | null>(null);
-  const [askError, setAskError] = useState<string | null>(null);
+  const [conversation, setConversation] = useState<ConversationTurn[]>([]);
+  const inputId = useId();
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!question.trim()) return;
+    const trimmed = question.trim();
+    if (!trimmed) return;
 
-    setPhase("asking");
-    setAskError(null);
-    setResult(null);
+    const id = nextTurnId++;
+    setConversation((prev) => [...prev, { id, question: trimmed, status: "pending" }]);
+    setQuestion("");
 
     try {
-      const response = await askQuestion(question);
-      setResult(response);
-      setPhase("answered");
+      const response = await askQuestion(trimmed);
+      setConversation((prev) =>
+        prev.map((turn) =>
+          turn.id === id
+            ? {
+                ...turn,
+                status: "done",
+                answer: response.answer,
+                found: response.found,
+                citations: response.citations,
+              }
+            : turn,
+        ),
+      );
     } catch (err) {
-      setPhase("ask-error");
-      setAskError(err instanceof Error ? err.message : "Failed to get an answer");
+      setConversation((prev) =>
+        prev.map((turn) =>
+          turn.id === id
+            ? {
+                ...turn,
+                status: "error",
+                errorMessage: err instanceof Error ? err.message : "Failed to get an answer",
+              }
+            : turn,
+        ),
+      );
     }
   }
 
@@ -37,57 +72,78 @@ export default function Ask() {
         <p>Ask in plain language and get an answer grounded in your uploaded documents.</p>
       </div>
 
-      <div className="field-row">
-        <label htmlFor="question">Question</label>
-      </div>
       <form onSubmit={handleSubmit} className="ask-form">
+        <label htmlFor={inputId} style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>
+          Question
+        </label>
         <input
-          id="question"
+          id={inputId}
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           placeholder="e.g. What was the total on the Acme invoice?"
+          autoComplete="off"
         />
-        <button type="submit" className="btn-primary" disabled={!question.trim() || phase === "asking"}>
-          {phase === "asking" ? "Asking…" : "Ask"}
+        <button type="submit" className="btn-primary" disabled={!question.trim()} aria-label="Ask">
+          <SendIcon size={18} />
         </button>
       </form>
 
-      {phase === "asking" && (
-        <div className="pipeline">
-          <div className="pipeline-track" />
-          <p className="pipeline-label" role="status">
-            Thinking…
-          </p>
+      {conversation.length === 0 ? (
+        <div className="empty-state">
+          <ChatIcon size={32} className="empty-state-icon" />
+          <p>Ask anything about your uploaded documents.</p>
         </div>
-      )}
+      ) : (
+        <div className="conversation">
+          {conversation.map((turn) => (
+            <div className="qa-turn" key={turn.id}>
+              <div className="qa-question">{turn.question}</div>
 
-      {phase === "ask-error" && (
-        <div className="panel error-box">
-          <p>{askError}</p>
-        </div>
-      )}
+              <div className="qa-answer">
+                {turn.status === "pending" && (
+                  <div className="pipeline">
+                    <div className="pipeline-spinner" />
+                    <p className="pipeline-label" role="status">
+                      Thinking…
+                    </p>
+                  </div>
+                )}
 
-      {phase === "answered" && result && result.found && (
-        <div className="panel answer-box fade-in">
-          <p>{result.answer}</p>
-          {result.citations && result.citations.length > 0 && (
-            <div>
-              <strong>Sources</strong>
-              <ul className="citation-list">
-                {result.citations.map((docId) => (
-                  <li key={docId}>
-                    <Link to={`/documents/${docId}`}>Document #{docId}</Link>
-                  </li>
-                ))}
-              </ul>
+                {turn.status === "error" && (
+                  <div className="panel error-box fade-in">
+                    <p>{turn.errorMessage}</p>
+                  </div>
+                )}
+
+                {turn.status === "done" && turn.found && (
+                  <div className="panel answer-box fade-in">
+                    <p style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", marginBottom: 0 }}>
+                      <CheckCircleIcon size={18} style={{ flexShrink: 0, marginTop: "0.15rem" }} />
+                      <span>{turn.answer}</span>
+                    </p>
+                    {turn.citations && turn.citations.length > 0 && (
+                      <ul className="citation-list">
+                        {turn.citations.map((docId) => (
+                          <li key={docId}>
+                            <Link to={`/documents/${docId}`}>Document #{docId}</Link>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {turn.status === "done" && !turn.found && (
+                  <div className="panel no-answer-box fade-in">
+                    <p style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", marginBottom: 0 }}>
+                      <AlertCircleIcon size={18} style={{ flexShrink: 0, marginTop: "0.15rem" }} />
+                      <span>{turn.answer || "No relevant information found in the uploaded documents."}</span>
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
-          )}
-        </div>
-      )}
-
-      {phase === "answered" && result && !result.found && (
-        <div className="panel no-answer-box fade-in">
-          <p>{result.answer || "No relevant information found in the uploaded documents."}</p>
+          ))}
         </div>
       )}
     </div>
