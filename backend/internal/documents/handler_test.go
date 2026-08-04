@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -187,7 +189,7 @@ func (f *fakeStore) SetFields(_ context.Context, id int64, fields map[string]str
 }
 
 // ListDocuments mirrors Store.ListDocuments's semantics against the
-// in-memory fake: apply the field/value filter (if any), then sort by
+// in-memory fake: apply the field/value/op filter (if any), then sort by
 // SortField (falling back to the fields map for anything that isn't one of
 // the top-level columns id/filename/status/created_at), with id as the
 // final tiebreaker — matching the real Store's `ORDER BY <col> <dir>, id ASC`
@@ -204,7 +206,7 @@ func (f *fakeStore) ListDocuments(_ context.Context, params ListParams) ([]*Docu
 
 	result := []*Document{}
 	for _, d := range f.docs {
-		if params.FilterField != "" && d.Fields[params.FilterField] != params.FilterValue {
+		if params.FilterField != "" && !matchesFilter(d.Fields[params.FilterField], params.FilterOp, params.FilterValue) {
 			continue
 		}
 		cp := *d
@@ -225,6 +227,60 @@ func (f *fakeStore) ListDocuments(_ context.Context, params ListParams) ([]*Docu
 	})
 
 	return result, nil
+}
+
+// matchesFilter mirrors, in Go, the same per-operator comparison
+// Store.ListDocuments builds in SQL (see its doc comment and
+// numericCleanupExpr/numericComparisonSQL in store.go) so fakeStore's filter
+// behavior agrees with the real Store's for the fast, no-DB handler tests in
+// list_test.go. fieldValue is the document's raw fields[field] value (never
+// trimmed/cleaned beforehand, matching fields->>$1 in SQL).
+func matchesFilter(fieldValue, op, filterValue string) bool {
+	switch op {
+	case "contains":
+		return strings.Contains(strings.ToLower(fieldValue), strings.ToLower(filterValue))
+	case "gt", "gte", "lt", "lte":
+		a, aOK := numericCleanup(fieldValue)
+		b, bOK := numericCleanup(filterValue)
+		if !aOK || !bOK {
+			// Mirrors the SQL NULLIF(...)::numeric comparison evaluating to
+			// NULL (excluded, not an error) when either side doesn't parse.
+			return false
+		}
+		switch op {
+		case "gt":
+			return a > b
+		case "gte":
+			return a >= b
+		case "lt":
+			return a < b
+		default: // "lte"
+			return a <= b
+		}
+	default: // "eq", and the zero value for backward compatibility
+		return fieldValue == filterValue
+	}
+}
+
+// numericCleanupRe mirrors the SQL regexp_replace(expr, '[^0-9.\-]', ”,
+// 'g') used by Store.ListDocuments's numericCleanupExpr: strips everything
+// except digits, '.', and '-' before parsing as a float.
+var numericCleanupRe = regexp.MustCompile(`[^0-9.\-]`)
+
+// numericCleanup mirrors numericCleanupExpr+::numeric in store.go: strips
+// non-numeric characters, then parses the remainder as a float. Returns
+// ok=false when the cleaned string is empty or doesn't parse — the fake's
+// equivalent of the SQL NULLIF(...)::numeric producing NULL.
+func numericCleanup(s string) (float64, bool) {
+	cleaned := numericCleanupRe.ReplaceAllString(s, "")
+	if cleaned == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(cleaned, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 // compareSortValue compares a and b on the given field name the same way

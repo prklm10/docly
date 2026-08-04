@@ -314,14 +314,88 @@ func (s *Store) SetFields(ctx context.Context, id int64, fields map[string]strin
 	return doc, nil
 }
 
+// numericCleanupExpr wraps expr (a SQL text expression) so it can be safely
+// compared numerically for the gt/gte/lt/lte operators below: fields are
+// stored as free-text strings from LLM extraction (e.g. "$4,756.54",
+// "500 USD"), so both the stored field value and the user's filter value
+// need the same cleanup before either can be compared numerically.
+//
+// A SQL regexp_replace strips everything except digits, a decimal point,
+// and a minus sign. The stripped-down text is then only cast to numeric if
+// it also matches a permissive "looks like a number" regex
+// (^-?[0-9]*\.?[0-9]+$) — otherwise the expression evaluates to SQL NULL.
+//
+// The regex guard is required, not just a nice-to-have: stripping alone is
+// not sufficient to guarantee valid numeric syntax. A value with an
+// embedded dash that isn't a leading minus sign — e.g. a date field like
+// "2024-01-15", which strips to "2024-01-15" (dashes pass the character
+// class) — is not valid numeric input, and casting it directly errors
+// (verified against a live Postgres instance:
+// `SELECT '2024-01-15'::numeric` raises "invalid input syntax for type
+// numeric"). A bare NULLIF(..., ”)::numeric only catches the
+// all-stripped-to-empty case (e.g. "N/A" -> ""); it does NOT catch this
+// case, and a naive implementation using only NULLIF would make the
+// *entire* query error out (not just exclude that one row) the moment any
+// document's field value stripped down to something dash-containing but
+// non-numeric. The regex guard is what actually delivers the documented,
+// intended behavior: a row whose field value can't be meaningfully parsed
+// as numeric after cleanup evaluates to NULL — excluded from the result
+// set, not an error — for every malformed case, not only the empty-string
+// one.
+func numericCleanupExpr(expr string) string {
+	cleaned := `regexp_replace(` + expr + `, '[^0-9.\-]', '', 'g')`
+	return `CASE WHEN ` + cleaned + ` ~ '^-?[0-9]*\.?[0-9]+$' THEN ` + cleaned + `::numeric ELSE NULL END`
+}
+
+// numericComparisonSQL maps a gt/gte/lt/lte FilterOp to its SQL comparison
+// operator. Only called with a value already validated against filterOps
+// (list.go), so the default case is unreachable in practice; it exists only
+// so this function has no other way to return anything but one of the four
+// literal operator strings below — never anything derived from user input.
+func numericComparisonSQL(op string) string {
+	switch op {
+	case "gt":
+		return ">"
+	case "gte":
+		return ">="
+	case "lt":
+		return "<"
+	case "lte":
+		return "<="
+	default:
+		return "="
+	}
+}
+
 // ListDocuments implements DocumentStore.
 //
 // The optional field/value filter is matched server-side against the JSONB
-// fields column via the ->> operator (fields->>$N = $N), per the plan's Key
-// Technical Decisions — the simplest approach given the flat key-value
-// fields schema, with no separate search index needed at this scale. The
-// filter field name is passed as a bound parameter (safe from injection);
-// only the sort column, below, is ever interpolated directly into the SQL
+// fields column via the ->> operator, per the plan's Key Technical
+// Decisions — the simplest approach given the flat key-value fields schema,
+// with no separate search index needed at this scale. Exactly how the
+// comparison is built depends on params.FilterOp (see ParseListParams in
+// list.go for the full ?op= scheme this serves), always via bound
+// parameters — the filter field name and value are never string-concatenated
+// into the SQL text:
+//
+//   - "eq" (default): `fields->>$1 = $2`, unchanged from before ?op=
+//     existed.
+//   - "contains": `fields->>$1 ILIKE '%' || $2 || '%'`, a case-insensitive
+//     substring match. Note: a $2 value containing a literal SQL LIKE
+//     wildcard character ('%' or '_') is interpreted as a wildcard rather
+//     than a literal character — a minor, acceptable limitation for a
+//     demo-scale filter over LLM-extracted free text, not worth escaping
+//     for this app's scope, but named explicitly here so it isn't a silent
+//     surprise.
+//   - "gt"/"gte"/"lt"/"lte": numeric comparison after the same cleanup is
+//     applied to both sides — see numericCleanupExpr's doc comment for why
+//     (free-text values like "$4,756.54") and its NULL/best-effort
+//     behavior for values that don't parse as numeric even after cleanup.
+//     The comparison operator symbol itself is never derived from user
+//     input: numericComparisonSQL maps FilterOp to one of four fixed
+//     literal strings before it's placed in the SQL text.
+//
+// Only the sort column, below, is ever interpolated directly into the SQL
 // text, and only after being checked against the sortableColumns allowlist.
 //
 // The sort column is either interpolated directly (when
@@ -353,7 +427,19 @@ func (s *Store) ListDocuments(ctx context.Context, params ListParams) ([]*Docume
 
 	if params.FilterField != "" {
 		args = append(args, params.FilterField, params.FilterValue)
-		fmt.Fprintf(&q, ` WHERE fields->>$%d = $%d`, len(args)-1, len(args))
+		fieldArg, valueArg := len(args)-1, len(args)
+
+		switch params.FilterOp {
+		case "contains":
+			fmt.Fprintf(&q, ` WHERE fields->>$%d ILIKE '%%' || $%d || '%%'`, fieldArg, valueArg)
+		case "gt", "gte", "lt", "lte":
+			fieldExpr := fmt.Sprintf(`fields->>$%d`, fieldArg)
+			valueExpr := fmt.Sprintf(`$%d`, valueArg)
+			fmt.Fprintf(&q, ` WHERE %s %s %s`,
+				numericCleanupExpr(fieldExpr), numericComparisonSQL(params.FilterOp), numericCleanupExpr(valueExpr))
+		default: // "eq", and any zero-value FilterOp from a pre-?op= caller
+			fmt.Fprintf(&q, ` WHERE fields->>$%d = $%d`, fieldArg, valueArg)
+		}
 	}
 
 	var orderExpr string

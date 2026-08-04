@@ -267,6 +267,219 @@ func TestList_FieldWithoutValue_Rejected(t *testing.T) {
 	}
 }
 
+// TestList_FilterOpContains_MatchesSubstringCaseInsensitively covers the
+// "contains" operator's happy path against the handler/fakeStore: a value
+// that is a case-insensitive substring of the field matches, and a value
+// that never appears in the field does not.
+func TestList_FilterOpContains_MatchesSubstringCaseInsensitively(t *testing.T) {
+	store := &fakeStore{}
+	store.docs = append(store.docs,
+		&Document{ID: 1, Filename: "a.pdf", Status: StatusReady, Fields: map[string]string{"vendor": "Acme Corporation"}},
+		&Document{ID: 2, Filename: "b.pdf", Status: StatusReady, Fields: map[string]string{"vendor": "Globex Inc"}},
+	)
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	// "corp" is a case-insensitive substring of "Acme Corporation" only.
+	req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=corp&op=contains", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	docs := decodeDocumentList(t, rec)
+	if len(docs) != 1 || docs[0].ID != 1 {
+		t.Fatalf("got %v, want exactly document 1 (vendor contains %q case-insensitively)", docs, "corp")
+	}
+}
+
+// TestList_FilterOpContains_NoMatch covers the "contains" operator's
+// no-match case: a value absent from every document's field returns an
+// empty list, not an error.
+func TestList_FilterOpContains_NoMatch(t *testing.T) {
+	store := &fakeStore{}
+	store.docs = append(store.docs,
+		&Document{ID: 1, Filename: "a.pdf", Status: StatusReady, Fields: map[string]string{"vendor": "Acme Corporation"}},
+	)
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=Nonexistent&op=contains", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	docs := decodeDocumentList(t, rec)
+	if len(docs) != 0 {
+		t.Errorf("got %d documents, want 0 for a \"contains\" filter with no matches", len(docs))
+	}
+}
+
+// TestList_FilterOpGt_NumericComparisonIncludesAndExcludes covers the "gt"
+// operator: a free-text amount field (e.g. "$4,756.54") is compared
+// numerically after stripping non-numeric characters, correctly including
+// rows above the threshold and excluding rows at or below it.
+func TestList_FilterOpGt_NumericComparisonIncludesAndExcludes(t *testing.T) {
+	store := &fakeStore{}
+	store.docs = append(store.docs,
+		&Document{ID: 1, Filename: "high.pdf", Status: StatusReady, Fields: map[string]string{"total": "$4,756.54"}},
+		&Document{ID: 2, Filename: "low.pdf", Status: StatusReady, Fields: map[string]string{"total": "$50.00"}},
+		&Document{ID: 3, Filename: "equal.pdf", Status: StatusReady, Fields: map[string]string{"total": "$100.00"}},
+	)
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	req := httptest.NewRequest(http.MethodGet, "/documents?field=total&value=100&op=gt", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	docs := decodeDocumentList(t, rec)
+	if len(docs) != 1 || docs[0].ID != 1 {
+		t.Fatalf("got %v, want exactly document 1 (total > 100, equal.pdf and low.pdf excluded)", docs)
+	}
+}
+
+// TestList_FilterOpLt_NumericComparisonIncludesAndExcludes covers the "lt"
+// operator's symmetric case to Gt above, and also covers the best-effort
+// behavior for a field value that isn't numeric-parseable even after
+// stripping (e.g. a date-like string): that row is excluded from the
+// comparison, not treated as an error.
+func TestList_FilterOpLt_NumericComparisonIncludesAndExcludes(t *testing.T) {
+	store := &fakeStore{}
+	store.docs = append(store.docs,
+		&Document{ID: 1, Filename: "low.pdf", Status: StatusReady, Fields: map[string]string{"total": "$50.00"}},
+		&Document{ID: 2, Filename: "high.pdf", Status: StatusReady, Fields: map[string]string{"total": "$4,756.54"}},
+		&Document{ID: 3, Filename: "unparseable.pdf", Status: StatusReady, Fields: map[string]string{"total": "2024-01-15"}},
+	)
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	req := httptest.NewRequest(http.MethodGet, "/documents?field=total&value=100&op=lt", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	docs := decodeDocumentList(t, rec)
+	if len(docs) != 1 || docs[0].ID != 1 {
+		t.Fatalf("got %v, want exactly document 1 (total < 100; the date-like unparseable value must be excluded, not erroring)", docs)
+	}
+}
+
+// TestList_FilterOpEqDefault_BackwardCompatible covers backward
+// compatibility: omitting ?op= entirely behaves identically to the
+// pre-?op= exact-match filter (the original TestList_FilterByFieldValue_
+// ReturnsOnlyMatchingDocuments scenario, asserted again here to pin the
+// default explicitly against FilterOp).
+func TestList_FilterOpEqDefault_BackwardCompatible(t *testing.T) {
+	store := &fakeStore{}
+	store.docs = append(store.docs,
+		&Document{ID: 1, Filename: "acme.pdf", Status: StatusReady, Fields: map[string]string{"vendor": "Acme"}},
+		&Document{ID: 2, Filename: "acme-corp.pdf", Status: StatusReady, Fields: map[string]string{"vendor": "Acme Corp"}},
+	)
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	// No ?op= given at all -- must behave as exact match, not a substring
+	// match against "Acme Corp" too.
+	req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=Acme", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	docs := decodeDocumentList(t, rec)
+	if len(docs) != 1 || docs[0].ID != 1 {
+		t.Fatalf("got %v, want exactly document 1 (default op must be exact match, not contains)", docs)
+	}
+}
+
+// TestList_FilterOpInvalid_Rejected covers the client-error path: an
+// unrecognized ?op= value is a 400, not silently ignored or defaulted.
+func TestList_FilterOpInvalid_Rejected(t *testing.T) {
+	store := &fakeStore{}
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=Acme&op=bogus", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	if store.listCalls != 0 {
+		t.Errorf("listCalls = %d, want 0 (must reject before querying the store)", store.listCalls)
+	}
+}
+
+// TestList_FilterOpWithoutFieldValue_Rejected covers the client-error path:
+// ?op= given without ?field=/?value= has nothing to apply to, so it is
+// rejected the same way a lone ?field= without ?value= is.
+func TestList_FilterOpWithoutFieldValue_Rejected(t *testing.T) {
+	store := &fakeStore{}
+	h := newTestHandler(store, succeedingExtractionClient())
+
+	req := httptest.NewRequest(http.MethodGet, "/documents?op=contains", nil)
+	rec := httptest.NewRecorder()
+	h.List(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	if store.listCalls != 0 {
+		t.Errorf("listCalls = %d, want 0 (must reject before querying the store)", store.listCalls)
+	}
+}
+
+// TestParseListParams_Op covers ParseListParams's ?op= validation directly
+// (rather than through the handler): every valid operator is accepted and
+// parsed onto FilterOp, an unrecognized value is rejected, an omitted ?op=
+// defaults FilterOp to "eq", and ?op= given without ?field=/?value= is
+// rejected.
+func TestParseListParams_Op(t *testing.T) {
+	validOps := []string{"eq", "contains", "gt", "gte", "lt", "lte"}
+	for _, op := range validOps {
+		t.Run("valid_"+op, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=Acme&op="+op, nil)
+			params, err := ParseListParams(req)
+			if err != nil {
+				t.Fatalf("ParseListParams() unexpected error for op=%q: %v", op, err)
+			}
+			if params.FilterOp != op {
+				t.Errorf("FilterOp = %q, want %q", params.FilterOp, op)
+			}
+		})
+	}
+
+	t.Run("invalid_op_rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=Acme&op=notarealop", nil)
+		if _, err := ParseListParams(req); err == nil {
+			t.Fatal("ParseListParams() expected an error for an unrecognized op, got nil")
+		}
+	})
+
+	t.Run("omitted_op_defaults_to_eq", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/documents?field=vendor&value=Acme", nil)
+		params, err := ParseListParams(req)
+		if err != nil {
+			t.Fatalf("ParseListParams() unexpected error: %v", err)
+		}
+		if params.FilterOp != "eq" {
+			t.Errorf("FilterOp = %q, want %q (default when ?op= is omitted)", params.FilterOp, "eq")
+		}
+	})
+
+	t.Run("op_without_field_value_rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/documents?op=contains", nil)
+		if _, err := ParseListParams(req); err == nil {
+			t.Fatal("ParseListParams() expected an error for op given without field/value, got nil")
+		}
+	})
+}
+
 // TestList_EmptyStore_ReturnsEmptyList covers the edge case: no documents
 // uploaded yet returns an empty (non-null) list, not an error.
 func TestList_EmptyStore_ReturnsEmptyList(t *testing.T) {
