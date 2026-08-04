@@ -148,7 +148,9 @@ export default function Review() {
 
   return (
     <section>
-      <h1>Document #{data.document_id}</h1>
+      <h1>
+        Document <span className="ledger">#{data.document_id}</span>
+      </h1>
       <p>
         <span className={`status-badge status-${data.status}`}>{data.status}</span>
       </p>

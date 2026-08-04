@@ -1,15 +1,20 @@
 /* ---------------------------------------------------------------------
-   Design tokens. "Document workbench" aesthetic: warm paper surface,
-   a serif display face for headings (Fraunces) paired with a clean
-   geometric sans for body/UI (IBM Plex Sans), one confident accent
-   (deep teal) for actions and success states. Cardless by default —
-   dividers and whitespace carry structure instead of chrome.
+   Design tokens. "Document workbench" aesthetic, grounded in the actual
+   subject matter (invoices, contracts, ledgers): kraft-paper surface,
+   a serif display face for headings (Fraunces), a clean sans for body/UI
+   (IBM Plex Sans), and a monospace utility face (IBM Plex Mono) for
+   status/metadata/timestamps — the "ledger" register. Accent is a deep
+   stamp-ink indigo, not the generic warm-cream+terracotta pairing.
+   Signature detail: hairline registration-mark ticks at panel corners,
+   evoking an inspection/stamp mark on a physical document. Cardless by
+   default — dividers and whitespace carry structure instead of chrome.
    --------------------------------------------------------------------- */
 :root {
   color-scheme: light dark;
 
   --font-display: "Fraunces", Georgia, serif;
   --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
 
   --space-1: 0.25rem;
   --space-2: 0.5rem;
@@ -25,49 +30,49 @@
 
   --ease: cubic-bezier(0.2, 0.6, 0.2, 1);
 
-  /* Light palette (default) */
-  --color-bg: #faf7f2;
-  --color-surface: #ffffff;
-  --color-border: #e4ddd0;
-  --color-text: #241f1a;
-  --color-text-muted: #6b6258;
+  /* Light palette (default) — kraft paper, india-ink text */
+  --color-bg: #f5f0e4;
+  --color-surface: #fffdf8;
+  --color-border: #ddd3bd;
+  --color-text: #211c15;
+  --color-text-muted: #756a56;
 
-  --color-accent: #1f6f66;
-  --color-accent-hover: #16544d;
-  --color-accent-contrast: #ffffff;
-  --color-accent-soft: #e4f2ef;
+  --color-accent: #2c4870;
+  --color-accent-hover: #1f3554;
+  --color-accent-contrast: #fbf8f2;
+  --color-accent-soft: #e6ebf3;
 
-  --color-success-bg: #e3f3ea;
-  --color-success-text: #1f6f4a;
-  --color-warning-bg: #fbf0dd;
-  --color-warning-text: #8a5a13;
-  --color-danger-bg: #fbe9e7;
+  --color-success-bg: #e6efe2;
+  --color-success-text: #3f6b3f;
+  --color-warning-bg: #f7ecd6;
+  --color-warning-text: #8a5c0f;
+  --color-danger-bg: #f6e4de;
   --color-danger-text: #9c3b2e;
-  --color-danger-border: #eec9c2;
+  --color-danger-border: #e2c3b6;
 
-  --shadow-sm: 0 1px 2px rgba(36, 31, 26, 0.06);
+  --shadow-sm: 0 1px 2px rgba(33, 28, 21, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-bg: #161513;
-    --color-surface: #201e1b;
-    --color-border: #35322c;
-    --color-text: #f1ece2;
-    --color-text-muted: #a39a8c;
+    --color-bg: #17140f;
+    --color-surface: #211d16;
+    --color-border: #3a3327;
+    --color-text: #f1ece0;
+    --color-text-muted: #a89b83;
 
-    --color-accent: #5cc2b1;
-    --color-accent-hover: #7ad3c4;
-    --color-accent-contrast: #10201d;
-    --color-accent-soft: #1d332f;
+    --color-accent: #86a6d6;
+    --color-accent-hover: #a9c2e6;
+    --color-accent-contrast: #101826;
+    --color-accent-soft: #232f42;
 
-    --color-success-bg: #17301f;
-    --color-success-text: #7fd9a4;
-    --color-warning-bg: #322a15;
-    --color-warning-text: #e0b566;
-    --color-danger-bg: #34201d;
-    --color-danger-text: #f0968a;
-    --color-danger-border: #4a2e29;
+    --color-success-bg: #1c2c1c;
+    --color-success-text: #8fc98f;
+    --color-warning-bg: #33290f;
+    --color-warning-text: #e3b565;
+    --color-danger-bg: #331f1a;
+    --color-danger-text: #e79587;
+    --color-danger-border: #4d3128;
 
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
   }
@@ -149,12 +154,27 @@ a {
 }
 
 .app-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
   font-family: var(--font-display);
   font-size: 1.15rem;
   font-weight: 600;
   color: var(--color-text);
   text-decoration: none;
   letter-spacing: -0.01em;
+}
+
+/* The brand mark: a small stamp-ink square, standing in for the app's
+   "inspect and file" function rather than a literal logo. */
+.app-brand::before {
+  content: "";
+  display: inline-block;
+  width: 0.6rem;
+  height: 0.6rem;
+  background: var(--color-accent);
+  border-radius: 2px;
+  transform: rotate(6deg);
 }
 
 .app-nav {
@@ -276,10 +296,18 @@ select:focus-visible {
   gap: 0.35rem;
   padding: 0.2rem 0.65rem;
   border-radius: var(--radius-full);
-  font-size: 0.75rem;
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.06em;
+}
+
+/* Ledger register: timestamps, counts, and other data-like values read as
+   monospaced figures, distinct from body prose — the "manifest" detail. */
+.ledger {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .status-processing {
@@ -298,9 +326,37 @@ select:focus-visible {
 }
 
 .panel {
+  position: relative;
   border-radius: var(--radius-md);
   padding: var(--space-4) var(--space-6);
   margin: var(--space-4) 0;
+}
+
+/* Signature detail: hairline registration-mark ticks at two corners, like
+   an inspection mark stamped on a physical document. Used sparingly — only
+   on panels that report a definitive outcome (error, answer, no-match) —
+   not on every box, so it stays a signature rather than wallpaper. */
+.panel::before,
+.panel::after {
+  content: "";
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  opacity: 0.5;
+}
+
+.panel::before {
+  top: 6px;
+  left: 6px;
+  border-top: 1.5px solid currentColor;
+  border-left: 1.5px solid currentColor;
+}
+
+.panel::after {
+  bottom: 6px;
+  right: 6px;
+  border-bottom: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
 }
 
 .error-box {
@@ -519,6 +575,16 @@ select:focus-visible {
 
 .sort-header:hover {
   color: var(--color-text);
+}
+
+.field-count-link {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  text-decoration: none;
+}
+
+.field-count-link:hover {
+  text-decoration: underline;
 }
 
 .empty-state {

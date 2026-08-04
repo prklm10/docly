@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { listDocuments } from "../api/client";
@@ -7,8 +7,14 @@ import type { Document } from "../api/client";
 type LoadState = "loading" | "loaded" | "load-error";
 type SortDirection = "asc" | "desc";
 
-/** Columns other than the JSONB fields blob -- these are always sortable and
- * always present, unlike the LLM-inferred field keys below. */
+/** The table's fixed columns. Extracted fields are LLM-inferred per
+ * document -- an invoice and a resume share no field names -- so rendering
+ * one column per field name ever seen (the union across every loaded
+ * document) produces a sparse, mostly-empty grid that gets worse with every
+ * additional document type uploaded. Filtering by a specific field is still
+ * available via the form below; it just isn't every field, all the time,
+ * as a column. Open a document (via the date link) to see its full field
+ * list on the Review page. */
 const BASE_SORT_COLUMNS: { key: string; label: string }[] = [
   { key: "created_at", label: "Uploaded" },
   { key: "filename", label: "Filename" },
@@ -115,8 +121,6 @@ export default function Table() {
   const hasDocuments = documents.length > 0;
   const isFiltered = activeFilter !== null;
 
-  const extraFieldColumns = useMemo(() => knownFieldNames, [knownFieldNames]);
-
   return (
     <div>
       <div className="page-intro">
@@ -200,33 +204,38 @@ export default function Table() {
                   </th>
                 );
               })}
-              {extraFieldColumns.map((name) => (
-                <th key={name} scope="col">
-                  {name}
-                </th>
-              ))}
+              <th scope="col">Fields</th>
             </tr>
           </thead>
           <tbody>
-            {documents.map((doc) => (
-              <tr key={doc.id}>
-                <td>
-                  <Link to={`/documents/${doc.id}`}>
-                    {new Date(doc.created_at).toLocaleString()}
-                  </Link>
-                </td>
-                <td>{doc.filename}</td>
-                <td>
-                  <span className={`status-badge status-${doc.status}`}>{doc.status}</span>
-                  {doc.status === "failed" && doc.error_message && (
-                    <div className="error-box">{doc.error_message}</div>
-                  )}
-                </td>
-                {extraFieldColumns.map((name) => (
-                  <td key={name}>{doc.fields[name] ?? ""}</td>
-                ))}
-              </tr>
-            ))}
+            {documents.map((doc) => {
+              const fieldCount = Object.keys(doc.fields).length;
+              return (
+                <tr key={doc.id}>
+                  <td>
+                    <Link to={`/documents/${doc.id}`} className="ledger">
+                      {new Date(doc.created_at).toLocaleString()}
+                    </Link>
+                  </td>
+                  <td>{doc.filename}</td>
+                  <td>
+                    <span className={`status-badge status-${doc.status}`}>{doc.status}</span>
+                    {doc.status === "failed" && doc.error_message && (
+                      <div className="error-box">{doc.error_message}</div>
+                    )}
+                  </td>
+                  <td>
+                    {fieldCount > 0 ? (
+                      <Link to={`/documents/${doc.id}`} className="field-count-link">
+                        {fieldCount} extracted &rsaquo;
+                      </Link>
+                    ) : (
+                      <span className="field-list-empty">&mdash;</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}
