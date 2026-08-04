@@ -12,6 +12,7 @@ package qa
 import (
 	"context"
 	"fmt"
+	"log"
 
 	"backend/internal/embeddings"
 )
@@ -26,21 +27,28 @@ const DefaultTopK = 5
 // relevant documents for the question (R12), short-circuiting before any
 // LLM call.
 //
-// This value and its rationale carry over unchanged from the prior
-// OpenAI-based client (text-embedding-3-small), where cosine distance ranges
-// roughly 0 (identical) to 2 (opposite): semantically related text on that
-// model typically landed below ~0.25, while unrelated text commonly fell in
-// the ~0.3-0.6+ range. 0.35 was chosen as a deliberately
-// permissive-but-not-wide-open first cut: tight enough to reject clearly
-// off-topic questions before spending an LLM call, loose enough not to
-// reject legitimate paraphrased questions against a small demo-scale
-// corpus. This has not been re-validated against gemini-embedding-001's own
-// distance distribution (which may differ) — the plan explicitly defers
-// tuning this to real query/document pairs (Open Questions: "Deferred to
-// Implementation"), and the more important defense against a threshold
-// that's too loose at small-corpus scale is the secondary LLM grounding
-// check in synthesize.go, not this constant alone.
-const DistanceThreshold = 0.35
+// This value was originally carried over unchanged from the prior
+// OpenAI-based client (text-embedding-3-small) at 0.35, and that turned out
+// to be materially too tight for gemini-embedding-001: real-world testing
+// after the Gemini migration showed short, legitimately-relevant questions
+// (e.g. "What is the monthly retainer fee?" against a document that answers
+// it) landing just above 0.35 and getting incorrectly rejected as
+// out-of-corpus, while a more verbosely-phrased version of the identical
+// question landed under it. gemini-embedding-001's distance distribution is
+// evidently wider/shifted relative to text-embedding-3-small's.
+//
+// 0.75 is a deliberately loose value chosen to stop this threshold from
+// being the thing that rejects legitimate questions: it now mostly exists
+// to short-circuit obviously-nothing-in-the-corpus cases (an empty/tiny
+// corpus, or a question embedding nowhere near anything stored) before
+// spending an LLM call. The real semantic gate against actually-irrelevant
+// questions that happen to embed within range is the secondary LLM
+// grounding check in synthesize.go, not this constant — see Retrieve's
+// caller in handler.go. Retrieve logs the closest chunk's actual distance
+// for every query (see below) specifically so this value can be tightened
+// again with real numbers instead of another guess, if the grounding check
+// alone proves too permissive in practice.
+const DistanceThreshold = 0.75
 
 // NoMatchReason distinguishes why Retrieve found no usable candidate chunks,
 // so callers (and tests) can tell the zero-rows short-circuit apart from the
@@ -112,6 +120,11 @@ func Retrieve(ctx context.Context, embedder embeddings.Client, store embeddings.
 	if len(chunks) == 0 {
 		return nil, NoMatchEmptyCorpus, nil
 	}
+
+	// Logged unconditionally (not just on rejection) so DistanceThreshold can
+	// be tuned from real observed values rather than another guess -- see
+	// the constant's doc comment.
+	log.Printf("qa: closest chunk distance %.4f for question %q (threshold %.2f)", chunks[0].Distance, question, DistanceThreshold)
 
 	if chunks[0].Distance > DistanceThreshold {
 		return nil, NoMatchAboveThreshold, nil
