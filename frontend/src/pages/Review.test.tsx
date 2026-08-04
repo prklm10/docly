@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import Review from "./Review";
+import { ToastProvider } from "../components/Toast";
 import * as apiClient from "../api/client";
 import type { DocumentFields, Document } from "../api/client";
 
@@ -12,13 +13,19 @@ const mockedGetDocumentFields = vi.mocked(apiClient.getDocumentFields);
 const mockedUpdateDocumentFields = vi.mocked(apiClient.updateDocumentFields);
 const mockedRetryDocument = vi.mocked(apiClient.retryDocument);
 
+// Review calls useToast() for save feedback, which throws outside a
+// ToastProvider (see Toast.tsx) -- Layout.tsx normally mounts the provider
+// once for the whole app, but Review is tested standalone here, so the
+// render helper wraps it the same way Layout does.
 function renderReview(id = "1") {
   return render(
-    <MemoryRouter initialEntries={[`/documents/${id}`]}>
-      <Routes>
-        <Route path="/documents/:id" element={<Review />} />
-      </Routes>
-    </MemoryRouter>,
+    <ToastProvider>
+      <MemoryRouter initialEntries={[`/documents/${id}`]}>
+        <Routes>
+          <Route path="/documents/:id" element={<Review />} />
+        </Routes>
+      </MemoryRouter>
+    </ToastProvider>,
   );
 }
 
@@ -98,7 +105,29 @@ describe("Review page", () => {
         total: "$100.00",
       }),
     );
-    expect(await screen.findByText(/^saved\.$/i)).toBeInTheDocument();
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
+  });
+
+  it("shows an error toast when saving fails, without losing the button's own error state", async () => {
+    mockedGetDocumentFields.mockResolvedValue(makeFields());
+    mockedUpdateDocumentFields.mockRejectedValue(new Error("Save failed: network error"));
+
+    renderReview();
+
+    const vendorInput = await screen.findByLabelText("vendor");
+    const user = userEvent.setup();
+    await user.clear(vendorInput);
+    await user.type(vendorInput, "Acme Corp Inc.");
+
+    const saveButton = screen.getByRole("button", { name: /^save$/i });
+    await user.click(saveButton);
+
+    await waitFor(() => expect(mockedUpdateDocumentFields).toHaveBeenCalled());
+    // The message appears twice: once in the inline error panel (persistent
+    // button-state feedback) and once in the toast (additive feedback).
+    const matches = await screen.findAllByText("Save failed: network error");
+    expect(matches.length).toBe(2);
+    expect(saveButton).not.toBeDisabled();
   });
 
   it("shows a non-editable pending state for a processing document, with 'taking longer than expected' and a retry action once stuck", async () => {
