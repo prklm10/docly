@@ -115,6 +115,12 @@ See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a full runbook — Supabase
 (Postgres + pgvector) + Render (Go API) + Vercel/Netlify (static frontend), all
 on free tiers.
 
+## Why it's built this way
+
+See [`docs/DECISIONS.md`](docs/DECISIONS.md) for the reasoning behind the
+stack choices, the Postgres+pgvector data layer, the LLM provider migration,
+the async ingest pipeline, and the hosting split.
+
 ## Project structure
 
 ```
