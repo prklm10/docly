@@ -29,8 +29,6 @@ async function selectAndSubmit(file: File) {
   const user = userEvent.setup();
   const input = screen.getByLabelText(/choose file/i);
   await user.upload(input, file);
-  const button = screen.getByRole("button", { name: /^upload$/i });
-  await user.click(button);
 }
 
 function makeDocument(overrides: Partial<Document> = {}): Document {

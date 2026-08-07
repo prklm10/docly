@@ -543,6 +543,13 @@ select:focus-visible {
   transform: scale(1.01);
 }
 
+.dropzone.dropzone-busy {
+  cursor: default;
+  border-style: solid;
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+
 .dropzone input[type="file"] {
   display: none;
 }
@@ -561,12 +568,6 @@ select:focus-visible {
 .dropzone-hint {
   font-size: 0.85rem;
   color: var(--color-text-muted);
-}
-
-.dropzone-file {
-  font-size: 0.9rem;
-  color: var(--color-accent);
-  font-weight: 600;
 }
 
 /* ---------------------------------------------------------------------

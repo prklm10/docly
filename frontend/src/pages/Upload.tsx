@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DragEvent, FormEvent } from "react";
+import type { DragEvent } from "react";
 import { Link } from "react-router-dom";
 import { uploadDocument, retryDocument, listDocuments } from "../api/client";
 import type { Document } from "../api/client";
@@ -67,9 +67,9 @@ function isStuck(doc: Document): boolean {
 export default function Upload() {
   const { showToast } = useToast();
 
-  const [file, setFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [phase, setPhase] = useState<UploadPhase>("idle");
+  const [uploadingName, setUploadingName] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   const [recentDocs, setRecentDocs] = useState<Document[]>([]);
@@ -143,21 +143,20 @@ export default function Upload() {
   function handleDrop(e: DragEvent<HTMLLabelElement>) {
     e.preventDefault();
     setDragActive(false);
+    if (phase === "uploading") return;
     const dropped = e.dataTransfer.files?.[0];
-    if (dropped) setFile(dropped);
+    if (dropped) handleFile(dropped);
   }
 
-  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!file) return;
-
+  async function handleFile(selected: File) {
     setPhase("uploading");
+    setUploadingName(selected.name);
     setUploadError(null);
 
     try {
-      const doc = await uploadDocument(file);
+      const doc = await uploadDocument(selected);
       setPhase("idle");
-      setFile(null);
+      setUploadingName(null);
       showToast("Upload received — processing now", "success");
 
       setHighlightId(doc.id);
@@ -170,6 +169,7 @@ export default function Upload() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Upload failed";
       setPhase("upload-error");
+      setUploadingName(null);
       setUploadError(message);
       showToast(message, "error");
     }
@@ -200,38 +200,40 @@ export default function Upload() {
         </p>
       </div>
 
-      <form onSubmit={handleSubmit}>
-        <label
-          className={`dropzone${dragActive ? " drag-active" : ""}`}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-        >
-          <input
-            type="file"
-            accept={ACCEPTED_EXTENSIONS}
-            aria-label="Choose file"
-            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-          />
-          <UploadCloudIcon size={40} className="dropzone-icon" />
-          <span className="dropzone-title">Drop a document here, or click to browse</span>
-          <span className="dropzone-hint">PDF, DOC, DOCX, or TXT</span>
-          {file && <span className="dropzone-file">{file.name}</span>}
-        </label>
-
-        <button type="submit" className="btn-primary" disabled={!file || phase === "uploading"}>
-          {phase === "uploading" ? "Uploading…" : "Upload"}
-        </button>
-      </form>
-
-      {phase === "uploading" && (
-        <section className="pipeline fade-in">
-          <span className="pipeline-spinner" />
-          <p className="pipeline-label" role="status">
-            Uploading…
-          </p>
-        </section>
-      )}
+      <label
+        className={`dropzone${dragActive ? " drag-active" : ""}${
+          phase === "uploading" ? " dropzone-busy" : ""
+        }`}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        <input
+          type="file"
+          accept={ACCEPTED_EXTENSIONS}
+          aria-label="Choose file"
+          disabled={phase === "uploading"}
+          onChange={(e) => {
+            const selected = e.target.files?.[0];
+            e.target.value = "";
+            if (selected) handleFile(selected);
+          }}
+        />
+        {phase === "uploading" ? (
+          <>
+            <span className="pipeline-spinner" />
+            <span className="dropzone-title" role="status">
+              Uploading {uploadingName}…
+            </span>
+          </>
+        ) : (
+          <>
+            <UploadCloudIcon size={40} className="dropzone-icon" />
+            <span className="dropzone-title">Drop a document here, or click to browse</span>
+            <span className="dropzone-hint">PDF, DOC, DOCX, or TXT — upload starts right away</span>
+          </>
+        )}
+      </label>
 
       {phase === "upload-error" && (
         <div className="panel error-box fade-in">
